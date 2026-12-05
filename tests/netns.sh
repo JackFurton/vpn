@@ -137,4 +137,16 @@ ip netns exec vpn-b curl -sf http://10.8.0.1:8000/blob -o "$WORK/got"
 cmp "$WORK/blob" "$WORK/got"
 echo "1 MB transferred intact"
 
+echo "== vpnd show over control socket"
+"$VPND" show --control "$WORK/a.sock" | tee /dev/stderr | grep -q "^interface: tun0$"
+"$VPND" show --control "$WORK/a.sock" --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["interface"] == "tun0", s
+assert s["listen_port"] == 51820, s
+assert len(s["peers"]) == 2, s
+assert all(p["has_session"] and p["endpoint"] is not None for p in s["peers"]), s
+assert sum(p["tx_bytes"] for p in s["peers"]) >= 1_000_000, s
+'
+
 echo "PASS"

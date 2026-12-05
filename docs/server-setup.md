@@ -67,6 +67,20 @@ isn't refreshed on reload, and the daemon can no longer read
 (which need an OS route), still need a restart. Reload says so when it
 sees them, and refuses a different `private_key` outright.
 
+### Checking status
+
+The same control socket answers live status queries without needing the
+Prometheus endpoint enabled:
+
+```sh
+sudo vpnd show                       # every running tunnel in /run/vpnd
+sudo vpnd show -i vpn0               # one tunnel
+sudo vpnd show -i vpn0 --json        # structured JSON for scripting
+```
+
+Each peer entry shows its last seen endpoint, `allowed_ips`, session state,
+time since the last handshake, and wire-level transfer counts.
+
 ## 2. Turn on forwarding
 
 By default Linux only delivers packets addressed to itself and drops the

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
-use vpn_proto::device::{Dest, Device, Outbox, PeerChanges, PeerConfig};
+use vpn_proto::device::{Dest, Device, Outbox, PeerChanges, PeerConfig, Stats};
 use vpn_proto::session::Session;
 
 use crate::tun::{Tun, TunRx, TunTx};
@@ -42,9 +42,10 @@ impl PacketDevice for Tun {
 /// workers for any crypto at all.
 const INLINE_BYTES: usize = if cfg!(test) { 1 } else { 8 * 1024 };
 
-/// Changes to a running device, from the control socket.
+/// Requests to a running device, from the control socket.
 pub enum Command {
     SetPeers(Vec<PeerConfig>, oneshot::Sender<PeerChanges>),
+    Stats(oneshot::Sender<Stats>),
 }
 
 /// Runs until `shutdown` resolves or the TUN device fails. `on_endpoints`
@@ -101,6 +102,9 @@ pub async fn run(
                     if device.take_endpoints_changed() {
                         on_endpoints(device.endpoints().map(|e| e.ip()).collect());
                     }
+                }
+                Command::Stats(reply) => {
+                    let _ = reply.send(device.stats(Instant::now()));
                 }
             },
             _ = ticker.tick() => {
@@ -404,6 +408,25 @@ mod tests {
         a.inject.send(ping.clone()).await.unwrap();
         let late = tokio::time::timeout(Duration::from_millis(300), b.delivered.recv()).await;
         assert!(late.is_err(), "B no longer knows A");
+        stop([a, b]).await;
+    }
+
+    #[tokio::test]
+    async fn stats_command_returns_live_device_state() {
+        let (a, mut b) = pair(1);
+        let ping = ipv4([10, 0, 0, 1], [10, 0, 0, 2]);
+        a.inject.send(ping.clone()).await.unwrap();
+        assert_eq!(next(&mut b).await, ping);
+
+        let (reply, stats) = oneshot::channel();
+        b.commands.send(Command::Stats(reply)).await.unwrap();
+        let stats = stats.await.unwrap();
+        assert_eq!(stats.peers.len(), 1);
+        assert!(stats.peers[0].has_session);
+        assert!(stats.peers[0].endpoint.is_some());
+        assert!(stats.peers[0].since_handshake.is_some());
+        assert_eq!(stats.peers[0].counters.rx_packets, 1);
+        assert!(stats.peers[0].counters.rx_bytes > 0);
         stop([a, b]).await;
     }
 
