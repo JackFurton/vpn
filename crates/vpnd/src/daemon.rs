@@ -48,7 +48,7 @@ pub async fn up(
     let listen_addr = udp.local_addr()?;
     let interface_name = tun.name().to_string();
     tracing::info!(
-        interface = %interface_name,
+        interface = tun.name(),
         listen = %listen_addr,
         public_key = %iface.private_key.public_key().to_base64(),
         peers = config.peers.len(),
