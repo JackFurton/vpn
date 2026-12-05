@@ -45,9 +45,11 @@ pub async fn up(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mut installed = crate::routes::Installed::default();
 
+    let listen_addr = udp.local_addr()?;
+    let interface_name = tun.name().to_string();
     tracing::info!(
-        interface = tun.name(),
-        listen = %udp.local_addr()?,
+        interface = %interface_name,
+        listen = %listen_addr,
         public_key = %iface.private_key.public_key().to_base64(),
         peers = config.peers.len(),
         "tunnel up"
@@ -74,43 +76,77 @@ pub async fn up(
 
     let (commands, command_rx) = mpsc::channel(1);
     let mut running = config;
-    let reload = move |new: Config| {
-        let checked = crate::control::check(&running, &routes, &new);
-        let peers = peer_configs(&new.peers);
-        if checked.is_ok() {
-            running.peers = new.peers;
+    let listen_port = listen_addr.port();
+    let control = move |req: crate::control::Request| {
+        enum Action {
+            Reload {
+                checked: Result<Vec<String>, String>,
+                peers: Vec<PeerConfig>,
+            },
+            Show(crate::control::ConfigSnapshot),
         }
+        let action = match req {
+            crate::control::Request::Reload(new) => {
+                let checked = crate::control::check(&running, &routes, &new);
+                let peers = peer_configs(&new.peers);
+                if checked.is_ok() {
+                    running.peers = new.peers;
+                }
+                Action::Reload { checked, peers }
+            }
+            crate::control::Request::Show => Action::Show(crate::control::ConfigSnapshot::new(
+                interface_name.clone(),
+                listen_port,
+                &running,
+            )),
+        };
         let commands = commands.clone();
         async move {
-            let mut notes = checked?;
-            let (reply, changes) = oneshot::channel();
             let gone = || "the tunnel is shutting down".to_string();
-            commands
-                .send(Command::SetPeers(peers, reply))
-                .await
-                .map_err(|_| gone())?;
-            let c = changes.await.map_err(|_| gone())?;
-            tracing::info!(
-                added = c.added,
-                removed = c.removed,
-                kept = c.kept,
-                "reloaded peers"
-            );
-            for note in &notes {
-                tracing::warn!("reload: {note}");
+            match action {
+                Action::Reload { checked, peers } => {
+                    let mut notes = checked?;
+                    let (reply, changes) = oneshot::channel();
+                    commands
+                        .send(Command::SetPeers(peers, reply))
+                        .await
+                        .map_err(|_| gone())?;
+                    let c = changes.await.map_err(|_| gone())?;
+                    tracing::info!(
+                        added = c.added,
+                        removed = c.removed,
+                        kept = c.kept,
+                        "reloaded peers"
+                    );
+                    for note in &notes {
+                        tracing::warn!("reload: {note}");
+                    }
+                    notes.insert(
+                        0,
+                        format!(
+                            "peers: {} added, {} removed, {} kept",
+                            c.added, c.removed, c.kept
+                        ),
+                    );
+                    Ok(notes)
+                }
+                Action::Show(snapshot) => {
+                    let (reply, stats) = oneshot::channel();
+                    commands
+                        .send(Command::Stats(reply))
+                        .await
+                        .map_err(|_| gone())?;
+                    let stats = stats.await.map_err(|_| gone())?;
+                    let status = snapshot.into_status(&stats);
+                    let json = serde_json::to_string(&status)
+                        .map_err(|e| format!("encoding status: {e}"))?;
+                    Ok(vec![json])
+                }
             }
-            notes.insert(
-                0,
-                format!(
-                    "peers: {} added, {} removed, {} kept",
-                    c.added, c.removed, c.kept
-                ),
-            );
-            Ok(notes)
         }
     };
-    tracing::info!(path = %control_path.display(), "listening for reloads");
-    let control_task = tokio::spawn(crate::control::serve(listener, reload));
+    tracing::info!(path = %control_path.display(), "control socket listening");
+    let control_task = tokio::spawn(crate::control::serve(listener, control));
 
     let on_endpoints = |eps| installed.update_endpoints(eps);
     // Crypto workers pay off where a wakeup brings tens of packets (Linux

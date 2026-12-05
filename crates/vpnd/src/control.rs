@@ -1,20 +1,31 @@
-//! The socket `vpnd reload` hands a new config to. systemd gives the daemon
-//! a copy of its config that `systemctl reload` doesn't refresh, and the
-//! dropped-privilege daemon can't read /etc/vpnd itself, so the new config
-//! has to come from a root process rather than a re-read.
+//! The Unix control socket `vpnd reload` and `vpnd show` talk to.
 //!
-//! One request per connection: the client writes `reload`, a newline and
-//! the config, then shuts down its write half. The daemon answers `ok` or
-//! `error` on the first line, then any notes, one per line.
+//! systemd gives the daemon a copy of its config that `systemctl reload`
+//! doesn't refresh, and the dropped-privilege daemon can't read `/etc/vpnd`
+//! itself, so a new config has to come from a root process rather than a
+//! re-read. The same root-only socket answers read-only `show` requests with
+//! live tunnel and peer state.
+//!
+//! One request per connection: the client writes `<command>\n<body>` (for
+//! `reload`, the config file; for `show`, an empty body) and shuts down its
+//! write half. The daemon answers `ok` or `error` on the first line, then the
+//! response payload.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io;
+use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use vpn_proto::device::Stats;
+use vpn_proto::keys::PublicKey;
 use zeroize::Zeroizing;
 
 use crate::config::Config;
@@ -23,19 +34,143 @@ use crate::routes::Plan;
 /// Bigger than any real config, small enough that a client can't make the
 /// daemon buffer much.
 const MAX_REQUEST: u64 = 1 << 20;
-/// A client that connects and stalls only holds up other reloads, but
-/// shouldn't do that for long.
+/// A client that connects and stalls only holds up other control requests,
+/// but shouldn't do that for long.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub fn default_path(interface: &str) -> PathBuf {
+pub fn default_dir() -> PathBuf {
     let run = if cfg!(target_os = "macos") {
         "/var/run"
     } else {
         "/run"
     };
-    Path::new(run)
-        .join("vpnd")
-        .join(format!("{interface}.sock"))
+    Path::new(run).join("vpnd")
+}
+
+pub fn default_path(interface: &str) -> PathBuf {
+    default_dir().join(format!("{interface}.sock"))
+}
+
+pub enum Request {
+    Reload(Config),
+    Show,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Status {
+    pub interface: String,
+    pub public_key: String,
+    pub listen_port: u16,
+    pub addresses: Vec<IpNet>,
+    pub mtu: u16,
+    pub under_load: bool,
+    pub cookie_replies_sent: u64,
+    pub drops: BTreeMap<String, u64>,
+    pub peers: Vec<PeerStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerStatus {
+    pub public_key: String,
+    pub endpoint: Option<SocketAddr>,
+    pub allowed_ips: Vec<IpNet>,
+    pub persistent_keepalive: Option<u16>,
+    pub has_session: bool,
+    pub last_handshake_secs: Option<u64>,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub handshakes: u64,
+}
+
+/// Non-secret config metadata snapshotted for a `show` request so the
+/// handler doesn't hold a borrow on `Config` across `.await` or clone the
+/// private key.
+pub struct ConfigSnapshot {
+    interface: String,
+    public_key: String,
+    listen_port: u16,
+    addresses: Vec<IpNet>,
+    mtu: u16,
+    peers: Vec<(PublicKey, Vec<IpNet>, Option<u16>)>,
+}
+
+impl ConfigSnapshot {
+    pub fn new(interface: String, listen_port: u16, running: &Config) -> Self {
+        Self {
+            interface,
+            public_key: running.interface.private_key.public_key().to_base64(),
+            listen_port,
+            addresses: running.interface.addresses.clone(),
+            mtu: running.interface.mtu,
+            peers: running
+                .peers
+                .iter()
+                .map(|p| {
+                    (
+                        p.public_key.clone(),
+                        p.allowed_ips.clone(),
+                        p.persistent_keepalive,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    pub fn into_status(self, stats: &Stats) -> Status {
+        let drops = stats
+            .drops
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(reason, n)| (reason.as_str().to_string(), *n))
+            .collect();
+        let peers = stats
+            .peers
+            .iter()
+            .map(|p| {
+                let configured = self.peers.iter().find(|(pk, _, _)| *pk == p.public_key);
+                PeerStatus {
+                    public_key: p.public_key.to_base64(),
+                    endpoint: p.endpoint,
+                    allowed_ips: configured.map_or_else(Vec::new, |(_, ips, _)| ips.clone()),
+                    persistent_keepalive: configured.and_then(|(_, _, ka)| *ka),
+                    has_session: p.has_session,
+                    last_handshake_secs: p.since_handshake.map(|d| d.as_secs()),
+                    rx_bytes: p.counters.rx_bytes,
+                    tx_bytes: p.counters.tx_bytes,
+                    rx_packets: p.counters.rx_packets,
+                    tx_packets: p.counters.tx_packets,
+                    handshakes: p.counters.handshakes,
+                }
+            })
+            .collect();
+        Status {
+            interface: self.interface,
+            public_key: self.public_key,
+            listen_port: self.listen_port,
+            addresses: self.addresses,
+            mtu: self.mtu,
+            under_load: stats.under_load,
+            cookie_replies_sent: stats.cookie_replies_sent,
+            drops,
+            peers,
+        }
+    }
+}
+
+impl Status {
+    /// Combines the daemon's running config with a live `Device::stats`
+    /// snapshot. Config holds `allowed_ips` and `persistent_keepalive`; the
+    /// device holds endpoints, sessions, and counters.
+    pub fn from_parts(
+        interface: String,
+        listen_port: u16,
+        running: &Config,
+        stats: &Stats,
+    ) -> Self {
+        ConfigSnapshot::new(interface, listen_port, running).into_status(stats)
+    }
 }
 
 pub struct Listener {
@@ -71,9 +206,9 @@ pub fn bind(path: &Path) -> Result<Listener> {
     Ok(Listener { inner, owner })
 }
 
-/// Answers requests one at a time. `reload` gets each new config and
-/// returns the lines to send back, or the reason it refused.
-pub async fn serve<F>(listener: Listener, mut reload: impl FnMut(Config) -> F)
+/// Answers requests one at a time. `handle` gets each parsed request and
+/// returns the lines to send back after `ok`, or the reason it refused.
+pub async fn serve<F>(listener: Listener, mut handle: impl FnMut(Request) -> F)
 where
     F: Future<Output = Result<Vec<String>, String>>,
 {
@@ -91,14 +226,14 @@ where
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out reading the request")));
         let answer = match request {
             Ok(text) => match parse(&text) {
-                Ok(config) => reload(config).await,
+                Ok(req) => handle(req).await,
                 Err(e) => Err(e),
             },
             Err(e) => Err(format!("{e:#}")),
         };
         let text = match answer {
-            Ok(notes) => std::iter::once("ok".to_string())
-                .chain(notes)
+            Ok(lines) => std::iter::once("ok".to_string())
+                .chain(lines)
                 .collect::<Vec<_>>(),
             Err(why) => {
                 tracing::warn!("control request refused: {why}");
@@ -122,21 +257,31 @@ async fn read(stream: &mut UnixStream, owner: u32) -> Result<Zeroizing<String>> 
     Ok(Zeroizing::new(text))
 }
 
-fn parse(text: &str) -> Result<Config, String> {
+fn parse(text: &str) -> Result<Request, String> {
+    if text == "show" || text == "show\n" {
+        return Ok(Request::Show);
+    }
     let Some(("reload", config)) = text.split_once('\n') else {
         return Err("unknown request".into());
     };
-    Config::parse(config).map_err(|e| e.to_string())
+    Config::parse(config)
+        .map(Request::Reload)
+        .map_err(|e| e.to_string())
 }
 
-/// Sends `config` (the file's text) to the daemon at `path` and returns its
-/// notes, or what it refused with.
-pub async fn reload(path: &Path, config: &str) -> Result<Vec<String>> {
+async fn exchange(path: &Path, request: &[u8]) -> Result<Vec<String>> {
     let mut stream = UnixStream::connect(path)
         .await
         .with_context(|| format!("connecting to {}", path.display()))?;
-    let request = Zeroizing::new(format!("reload\n{config}"));
-    stream.write_all(request.as_bytes()).await?;
+    exchange_stream(&mut stream, path, request).await
+}
+
+async fn exchange_stream(
+    stream: &mut UnixStream,
+    path: &Path,
+    request: &[u8],
+) -> Result<Vec<String>> {
+    stream.write_all(request).await?;
     stream.shutdown().await?;
     let mut reply = String::new();
     stream.read_to_string(&mut reply).await?;
@@ -145,6 +290,187 @@ pub async fn reload(path: &Path, config: &str) -> Result<Vec<String>> {
         Some("ok") => Ok(lines.collect()),
         Some("error") => bail!("{}", lines.collect::<Vec<_>>().join("\n")),
         _ => bail!("no answer from vpnd at {}", path.display()),
+    }
+}
+
+/// Sends `config` (the file's text) to the daemon at `path` and returns its
+/// notes, or what it refused with.
+pub async fn reload(path: &Path, config: &str) -> Result<Vec<String>> {
+    let request = Zeroizing::new(format!("reload\n{config}"));
+    exchange(path, request.as_bytes()).await
+}
+
+/// Queries live tunnel and peer status from the daemon at `path`.
+pub async fn show(path: &Path) -> Result<Status> {
+    let lines = exchange(path, b"show\n").await?;
+    decode_status(&lines, path)
+}
+
+fn decode_status(lines: &[String], path: &Path) -> Result<Status> {
+    let body = lines.join("\n");
+    serde_json::from_str(&body).with_context(|| format!("decoding status from {}", path.display()))
+}
+
+/// Queries every live tunnel whose socket lives in `dir`. Stale sockets left
+/// behind by stopped daemons (which couldn't unlink them after dropping
+/// privilege) are skipped; permission errors are still reported.
+pub async fn show_all(dir: &Path) -> Result<Vec<Status>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut sockets: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("sock") {
+            sockets.push(path);
+        }
+    }
+    sockets.sort();
+
+    let mut out = Vec::new();
+    for path in sockets {
+        match UnixStream::connect(&path).await {
+            Ok(mut stream) => {
+                let lines = exchange_stream(&mut stream, &path, b"show\n").await?;
+                out.push(decode_status(&lines, &path)?);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e).with_context(|| format!("connecting to {}", path.display())),
+        }
+    }
+    Ok(out)
+}
+
+/// Renders one tunnel's status in a `wg show`-like text format.
+pub fn format_status(status: &Status) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "interface: {}", status.interface);
+    let _ = writeln!(out, "  public key: {}", status.public_key);
+    let _ = writeln!(out, "  listening port: {}", status.listen_port);
+    let addrs = status
+        .addresses
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(out, "  addresses: {addrs}");
+    let _ = writeln!(out, "  mtu: {}", status.mtu);
+    if status.under_load {
+        if status.cookie_replies_sent > 0 {
+            let _ = writeln!(
+                out,
+                "  under load: yes ({} cookie replies)",
+                status.cookie_replies_sent
+            );
+        } else {
+            let _ = writeln!(out, "  under load: yes");
+        }
+    } else if status.cookie_replies_sent > 0 {
+        let _ = writeln!(out, "  cookie replies sent: {}", status.cookie_replies_sent);
+    }
+    if !status.drops.is_empty() {
+        let drops = status
+            .drops
+            .iter()
+            .map(|(reason, n)| format!("{n} {reason}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  dropped: {drops}");
+    }
+
+    for peer in &status.peers {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "peer: {}", peer.public_key);
+        if let Some(ep) = peer.endpoint {
+            let _ = writeln!(out, "  endpoint: {ep}");
+        }
+        let allowed = if peer.allowed_ips.is_empty() {
+            "(none)".to_string()
+        } else {
+            peer.allowed_ips
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(out, "  allowed ips: {allowed}");
+        let _ = writeln!(
+            out,
+            "  session: {}",
+            if peer.has_session { "up" } else { "down" }
+        );
+        if let Some(secs) = peer.last_handshake_secs {
+            let _ = writeln!(out, "  latest handshake: {}", format_ago(secs));
+        }
+        let _ = writeln!(
+            out,
+            "  transfer: {} received, {} sent ({} rx, {} tx packets)",
+            format_bytes(peer.rx_bytes),
+            format_bytes(peer.tx_bytes),
+            peer.rx_packets,
+            peer.tx_packets,
+        );
+        if let Some(ka) = peer.persistent_keepalive {
+            let _ = writeln!(
+                out,
+                "  persistent keepalive: every {}",
+                plural(u64::from(ka), "second")
+            );
+        }
+    }
+    out
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.2} {}", UNITS[unit])
+}
+
+fn format_ago(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rem_secs = secs % 60;
+
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(plural(days, "day"));
+    }
+    if hours > 0 {
+        parts.push(plural(hours, "hour"));
+    }
+    if mins > 0 && days == 0 {
+        parts.push(plural(mins, "minute"));
+    }
+    if (rem_secs > 0 && days == 0 && hours == 0) || parts.is_empty() {
+        parts.push(plural(rem_secs, "second"));
+    }
+    format!("{} ago", parts.join(", "))
+}
+
+fn plural(n: u64, unit: &str) -> String {
+    if n == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
     }
 }
 
@@ -186,6 +512,7 @@ pub fn check(running: &Config, installed: &Plan, new: &Config) -> Result<Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vpn_proto::device::{DropReason, PeerCounters, PeerStats};
     use vpn_proto::keys::KeyPair;
 
     fn config(private: &str, extra: &str) -> Config {
@@ -198,6 +525,37 @@ mod tests {
     fn peer(allowed: &str) -> String {
         let public = KeyPair::generate().unwrap().public.to_base64();
         format!("[[peer]]\npublic_key = \"{public}\"\nallowed_ips = [\"{allowed}\"]\n")
+    }
+
+    fn sample_status(iface: &str) -> Status {
+        let server = KeyPair::generate().unwrap();
+        let client = KeyPair::generate().unwrap();
+        let running = config(
+            &server.private.to_base64(),
+            &format!(
+                "listen_port = 51820\n\n[[peer]]\npublic_key = \"{}\"\nallowed_ips = [\"10.9.0.2/32\"]\npersistent_keepalive = 25\n",
+                client.public.to_base64()
+            ),
+        );
+        let stats = Stats {
+            peers: vec![PeerStats {
+                public_key: client.public,
+                endpoint: Some("203.0.113.5:51820".parse().unwrap()),
+                counters: PeerCounters {
+                    rx_bytes: 2048,
+                    rx_packets: 10,
+                    tx_bytes: 1_572_864,
+                    tx_packets: 20,
+                    handshakes: 2,
+                },
+                since_handshake: Some(Duration::from_secs(75)),
+                has_session: true,
+            }],
+            drops: vec![(DropReason::BadMac1, 3), (DropReason::Replay, 0)],
+            cookie_replies_sent: 1,
+            under_load: false,
+        };
+        Status::from_parts(iface.into(), 51820, &running, &stats)
     }
 
     #[test]
@@ -244,8 +602,16 @@ mod tests {
         );
         assert!(bind(&path).is_err(), "a live socket isn't replaced");
 
-        let server = tokio::spawn(serve(listener, |c: Config| async move {
-            Ok(vec![format!("{} peers", c.peers.len())])
+        let expected = sample_status("vpn0");
+        let expected_clone = expected.clone();
+        let server = tokio::spawn(serve(listener, move |req: Request| {
+            let expected = expected_clone.clone();
+            async move {
+                match req {
+                    Request::Reload(c) => Ok(vec![format!("{} peers", c.peers.len())]),
+                    Request::Show => Ok(vec![serde_json::to_string(&expected).unwrap()]),
+                }
+            }
         }));
         let key = KeyPair::generate().unwrap().private.to_base64();
         let text = format!(
@@ -253,12 +619,46 @@ mod tests {
             peer("10.9.0.2/32")
         );
         assert_eq!(reload(&path, &text).await.unwrap(), ["1 peers"]);
+        assert_eq!(show(&path).await.unwrap(), expected);
         let bad = reload(&path, "[interface]\n").await.unwrap_err();
         assert!(bad.to_string().contains("private_key"), "{bad}");
 
         server.abort();
         let _ = server.await;
         bind(&path).expect("a dead socket is replaced");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn show_all_discovers_live_sockets_and_skips_stale_ones() {
+        let dir = std::env::temp_dir().join(format!("vpnd-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(show_all(&dir).await.unwrap(), vec![]);
+
+        let live_path = dir.join("vpn0.sock");
+        let stale_path = dir.join("stale.sock");
+        let listener = bind(&live_path).unwrap();
+        let stale = bind(&stale_path).unwrap();
+        drop(stale);
+
+        let expected = sample_status("vpn0");
+        let expected_clone = expected.clone();
+        let server = tokio::spawn(serve(listener, move |req: Request| {
+            let expected = expected_clone.clone();
+            async move {
+                match req {
+                    Request::Reload(_) => Ok(vec![]),
+                    Request::Show => Ok(vec![serde_json::to_string(&expected).unwrap()]),
+                }
+            }
+        }));
+
+        let found = show_all(&dir).await.unwrap();
+        assert_eq!(found, vec![expected]);
+
+        server.abort();
+        let _ = server.await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -272,7 +672,7 @@ mod tests {
         let client = std::os::unix::net::UnixStream::connect(&path).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-        let server = tokio::spawn(serve(listener, |_: Config| async { Ok(vec![]) }));
+        let server = tokio::spawn(serve(listener, |_: Request| async { Ok(vec![]) }));
         client.set_nonblocking(true).unwrap();
         let mut client = UnixStream::from_std(client).unwrap();
         let key = KeyPair::generate().unwrap().private.to_base64();
@@ -286,8 +686,39 @@ mod tests {
 
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         server.abort();
+        let _ = server.await;
         std::fs::remove_dir_all(&dir).unwrap();
         read.unwrap();
         assert_eq!(reply, "ok\n");
+    }
+
+    #[test]
+    fn formats_status_bytes_and_ages() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.00 KiB");
+        assert_eq!(format_bytes(1_572_864), "1.50 MiB");
+
+        assert_eq!(format_ago(0), "0 seconds ago");
+        assert_eq!(format_ago(1), "1 second ago");
+        assert_eq!(format_ago(75), "1 minute, 15 seconds ago");
+        assert_eq!(format_ago(120), "2 minutes ago");
+        assert_eq!(format_ago(3665), "1 hour, 1 minute ago");
+        assert_eq!(format_ago(90_000), "1 day, 1 hour ago");
+
+        let rendered = format_status(&sample_status("vpn0"));
+        assert!(rendered.contains("interface: vpn0"));
+        assert!(rendered.contains("listening port: 51820"));
+        assert!(rendered.contains("cookie replies sent: 1"));
+        assert!(rendered.contains("dropped: 3 bad_mac1"));
+        assert!(!rendered.contains("replay"), "zero drops are omitted");
+        assert!(rendered.contains("endpoint: 203.0.113.5:51820"));
+        assert!(rendered.contains("allowed ips: 10.9.0.2/32"));
+        assert!(rendered.contains("session: up"));
+        assert!(rendered.contains("latest handshake: 1 minute, 15 seconds ago"));
+        assert!(
+            rendered.contains("transfer: 2.00 KiB received, 1.50 MiB sent (10 rx, 20 tx packets)")
+        );
+        assert!(rendered.contains("persistent keepalive: every 25 seconds"));
     }
 }

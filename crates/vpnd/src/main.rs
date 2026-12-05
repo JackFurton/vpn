@@ -44,10 +44,23 @@ enum Command {
         /// vpnd started as root. Linux only.
         #[arg(short, long)]
         user: Option<String>,
-        /// Socket `vpnd reload` connects to. Defaults to
+        /// Socket `vpnd reload` and `vpnd show` connect to. Defaults to
         /// /run/vpnd/INTERFACE.sock (/var/run on macOS).
         #[arg(long)]
         control: Option<PathBuf>,
+    },
+    /// Show live state of a running tunnel (or all running tunnels)
+    Show {
+        /// The running tunnel's interface. If omitted, shows all running
+        /// tunnels found in /run/vpnd (/var/run/vpnd on macOS).
+        #[arg(short, long, conflicts_with = "control")]
+        interface: Option<String>,
+        /// The running tunnel's control socket, if `up` was given one.
+        #[arg(long)]
+        control: Option<PathBuf>,
+        /// Print JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
     },
     /// Apply a changed config's peers to a running tunnel without dropping
     /// sessions. Interface settings still need a restart.
@@ -117,6 +130,34 @@ async fn main() -> Result<()> {
                 daemon::shutdown_signal(),
             )
             .await?;
+        }
+        Command::Show {
+            interface,
+            control,
+            json,
+        } => {
+            if let Some(path) =
+                control.or_else(|| interface.as_deref().map(vpnd::control::default_path))
+            {
+                let status = vpnd::control::show(&path).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    print!("{}", vpnd::control::format_status(&status));
+                }
+            } else {
+                let statuses = vpnd::control::show_all(&vpnd::control::default_dir()).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&statuses)?);
+                } else {
+                    for (i, status) in statuses.iter().enumerate() {
+                        if i > 0 {
+                            println!();
+                        }
+                        print!("{}", vpnd::control::format_status(status));
+                    }
+                }
+            }
         }
         Command::Reload {
             config,

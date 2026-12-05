@@ -98,6 +98,19 @@ systemctl reload "$UNIT"
 journalctl -u "$UNIT" -o cat | grep "reloaded peers" | tail -1 | tee /dev/stderr | grep -q "added=1"
 ping -c 3 -W 2 10.99.0.3
 
+echo "== show reports live tunnel and peer state"
+vpnd show -i vpntest | tee /dev/stderr | grep -q "^interface: vpntest$"
+vpnd show | grep -q "^interface: vpntest$"
+vpnd show -i vpntest --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["interface"] == "vpntest", s
+assert s["listen_port"] == 51899, s
+assert len(s["peers"]) == 2, s
+assert all(p["has_session"] for p in s["peers"]), s
+assert all(p["rx_packets"] > 0 and p["tx_packets"] > 0 for p in s["peers"]), s
+'
+
 echo "== systemd's exposure score"
 systemd-analyze security "$UNIT" --no-pager | tail -1
 
