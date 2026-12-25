@@ -83,6 +83,7 @@ pub async fn up(
                 checked: Result<Vec<String>, String>,
                 peers: Vec<PeerConfig>,
             },
+            ReloadDryRun(Result<Vec<String>, String>),
             Show(crate::control::ConfigSnapshot),
         }
         let action = match req {
@@ -93,6 +94,20 @@ pub async fn up(
                     running.peers = new.peers;
                 }
                 Action::Reload { checked, peers }
+            }
+            crate::control::Request::ReloadDryRun(new) => {
+                let checked = crate::control::check(&running, &routes, &new).map(|mut notes| {
+                    let c = crate::control::peer_changes(&running, &new);
+                    notes.insert(
+                        0,
+                        format!(
+                            "dry run: peers: {} added, {} removed, {} kept",
+                            c.added, c.removed, c.kept
+                        ),
+                    );
+                    notes
+                });
+                Action::ReloadDryRun(checked)
             }
             crate::control::Request::Show => Action::Show(crate::control::ConfigSnapshot::new(
                 interface_name.clone(),
@@ -130,6 +145,7 @@ pub async fn up(
                     );
                     Ok(notes)
                 }
+                Action::ReloadDryRun(checked) => checked,
                 Action::Show(snapshot) => {
                     let (reply, stats) = oneshot::channel();
                     commands

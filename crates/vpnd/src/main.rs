@@ -62,6 +62,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Validate a config file and print a short summary
+    Check {
+        #[arg(short, long)]
+        config: PathBuf,
+    },
     /// Apply a changed config's peers to a running tunnel without dropping
     /// sessions. Interface settings still need a restart.
     Reload {
@@ -73,6 +78,9 @@ enum Command {
         /// The running tunnel's control socket, if `up` was given one.
         #[arg(long)]
         control: Option<PathBuf>,
+        /// Report what would change without applying it.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Create a TUN device and log every packet the kernel routes into it
     #[command(hide = true)]
@@ -159,10 +167,15 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Command::Check { config } => {
+            let config = Config::load(&config)?;
+            print!("{}", config.format_summary());
+        }
         Command::Reload {
             config,
             interface,
             control,
+            dry_run,
         } => {
             let text = zeroize::Zeroizing::new(
                 std::fs::read_to_string(&config)
@@ -174,7 +187,12 @@ async fn main() -> Result<()> {
             let path = control.unwrap_or_else(|| {
                 vpnd::control::default_path(interface.as_deref().expect("clap requires one"))
             });
-            for note in vpnd::control::reload(&path, &text).await? {
+            let notes = if dry_run {
+                vpnd::control::reload_dry_run(&path, &text).await?
+            } else {
+                vpnd::control::reload(&path, &text).await?
+            };
+            for note in notes {
                 println!("{note}");
             }
         }

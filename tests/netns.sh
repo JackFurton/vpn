@@ -149,4 +149,21 @@ assert all(p["has_session"] and p["endpoint"] is not None for p in s["peers"]), 
 assert sum(p["tx_bytes"] for p in s["peers"]) >= 1_000_000, s
 '
 
+echo "== vpnd check and reload --dry-run"
+"$VPND" check -c "$WORK/a.toml" | tee /dev/stderr | grep -q "^peers: 2$"
+printf '[interface]\nprivate_key = "nope"\n' > "$WORK/bad.toml"
+if "$VPND" check -c "$WORK/bad.toml" 2>/dev/null; then echo "check accepted bad config"; exit 1; fi
+d_priv=$(key private); d_pub=$(echo "$d_priv" | "$VPND" pubkey)
+cp "$WORK/a.toml" "$WORK/a-next.toml"
+cat >> "$WORK/a-next.toml" <<CONF
+
+[[peer]]
+public_key = "$d_pub"
+allowed_ips = ["10.8.0.4/32"]
+CONF
+chmod 600 "$WORK/a-next.toml"
+"$VPND" reload --dry-run -c "$WORK/a-next.toml" --control "$WORK/a.sock" | tee /dev/stderr | grep -q "dry run: peers: 1 added, 0 removed, 2 kept"
+"$VPND" show --control "$WORK/a.sock" --json | python3 -c 'import json, sys; assert len(json.load(sys.stdin)["peers"]) == 2'
+if "$VPND" reload --dry-run -c "$WORK/b.toml" --control "$WORK/a.sock" 2>/dev/null; then echo "dry-run accepted mismatched private_key"; exit 1; fi
+
 echo "PASS"
