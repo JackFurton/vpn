@@ -3,6 +3,7 @@
 //! handled one at a time with a short timeout rather than pulling in an HTTP
 //! stack.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::io;
 use std::time::Duration;
@@ -11,12 +12,32 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use vpn_proto::device::{PeerCounters, Stats};
+use vpn_proto::keys::PublicKey;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 type CounterDef = (&'static str, &'static str, fn(&PeerCounters) -> u64);
 
-pub fn render(stats: &Stats) -> String {
+pub struct Publisher {
+    tx: watch::Sender<String>,
+    names: watch::Receiver<HashMap<PublicKey, String>>,
+}
+
+impl Publisher {
+    pub fn new(
+        tx: watch::Sender<String>,
+        names: watch::Receiver<HashMap<PublicKey, String>>,
+    ) -> Self {
+        Self { tx, names }
+    }
+
+    pub fn publish(&self, stats: &Stats) {
+        let names = self.names.borrow().clone();
+        self.tx.send_replace(render(stats, &names));
+    }
+}
+
+pub fn render(stats: &Stats, names: &HashMap<PublicKey, String>) -> String {
     let mut out = String::new();
     let peer_counters: [CounterDef; 5] = [
         (
@@ -50,8 +71,8 @@ pub fn render(stats: &Stats) -> String {
         for p in &stats.peers {
             let _ = writeln!(
                 out,
-                "{name}{{peer=\"{}\"}} {}",
-                p.public_key.to_base64(),
+                "{name}{{{}}} {}",
+                peer_labels(&p.public_key, names),
                 get(&p.counters)
             );
         }
@@ -66,8 +87,8 @@ pub fn render(stats: &Stats) -> String {
     for p in &stats.peers {
         let _ = writeln!(
             out,
-            "vpn_peer_session_up{{peer=\"{}\"}} {}",
-            p.public_key.to_base64(),
+            "vpn_peer_session_up{{{}}} {}",
+            peer_labels(&p.public_key, names),
             u8::from(p.has_session)
         );
     }
@@ -81,8 +102,8 @@ pub fn render(stats: &Stats) -> String {
         if let Some(age) = p.since_handshake {
             let _ = writeln!(
                 out,
-                "vpn_peer_last_handshake_age_seconds{{peer=\"{}\"}} {:.3}",
-                p.public_key.to_base64(),
+                "vpn_peer_last_handshake_age_seconds{{{}}} {:.3}",
+                peer_labels(&p.public_key, names),
                 age.as_secs_f64()
             );
         }
@@ -120,6 +141,21 @@ pub fn render(stats: &Stats) -> String {
     );
     let _ = writeln!(out, "vpn_under_load {}", u8::from(stats.under_load));
     out
+}
+
+fn peer_labels(public_key: &PublicKey, names: &HashMap<PublicKey, String>) -> String {
+    let key = public_key.to_base64();
+    match names.get(public_key) {
+        Some(name) => format!("peer=\"{key}\",name=\"{}\"", escape_label(name)),
+        None => format!("peer=\"{key}\""),
+    }
+}
+
+fn escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 fn header(out: &mut String, name: &str, help: &str, kind: &str) {
@@ -172,7 +208,7 @@ mod tests {
 
     use super::*;
 
-    fn stats() -> (Stats, String) {
+    fn stats() -> (Stats, PublicKey) {
         let peer = KeyPair::generate().unwrap().public;
         let mut d = Device::new(KeyPair::generate().unwrap().private, 1420);
         d.add_peer(PeerConfig {
@@ -181,13 +217,14 @@ mod tests {
             allowed_ips: vec![],
             persistent_keepalive: None,
         });
-        (d.stats(Instant::now()), peer.to_base64())
+        (d.stats(Instant::now()), peer)
     }
 
     #[test]
     fn renders_exposition_format() {
-        let (s, peer) = stats();
-        let text = render(&s);
+        let (s, peer_key) = stats();
+        let peer = peer_key.to_base64();
+        let text = render(&s, &HashMap::new());
         assert!(text.contains(&format!("vpn_peer_rx_bytes_total{{peer=\"{peer}\"}} 0\n")));
         assert!(text.contains("vpn_dropped_total{reason=\"replay\"} 0\n"));
         assert!(text.contains("# TYPE vpn_under_load gauge\n"));
@@ -201,6 +238,21 @@ mod tests {
                 .parse::<f64>()
                 .unwrap_or_else(|_| panic!("bad sample: {line}"));
         }
+
+        let mut names = HashMap::new();
+        names.insert(peer_key, "laptop".into());
+        let named = render(&s, &names);
+        assert!(named.contains(&format!(
+            "vpn_peer_rx_bytes_total{{peer=\"{peer}\",name=\"laptop\"}} 0\n"
+        )));
+        assert!(named.contains(&format!(
+            "vpn_peer_session_up{{peer=\"{peer}\",name=\"laptop\"}} 0\n"
+        )));
+    }
+
+    #[test]
+    fn escapes_prometheus_label_values() {
+        assert_eq!(escape_label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
     }
 
     #[tokio::test]

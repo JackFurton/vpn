@@ -1,5 +1,6 @@
 //! `vpnd up`: config in, running tunnel out.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
@@ -7,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::{mpsc, oneshot};
 use vpn_proto::device::{Device, PeerConfig};
+use vpn_proto::keys::PublicKey;
 
 use crate::config::{self, Config};
 use crate::event_loop::{self, Command};
@@ -54,6 +56,7 @@ pub async fn up(
         peers = config.peers.len(),
         "tunnel up"
     );
+    let (names_tx, names_rx) = tokio::sync::watch::channel(peer_names(&config.peers));
     let metrics = match iface.metrics {
         Some(addr) => {
             if !addr.ip().is_loopback() {
@@ -65,7 +68,7 @@ pub async fn up(
             let (tx, rx) = tokio::sync::watch::channel(String::new());
             tokio::spawn(crate::metrics::serve(listener, rx));
             tracing::info!(%addr, "serving metrics at /metrics");
-            Some(tx)
+            Some(crate::metrics::Publisher::new(tx, names_rx))
         }
         None => None,
     };
@@ -76,12 +79,24 @@ pub async fn up(
 
     let (commands, command_rx) = mpsc::channel(1);
     let mut running = config;
+    for p in &running.peers {
+        if let Some(name) = &p.name {
+            tracing::info!(
+                interface = %interface_name,
+                peer = %p.public_key.to_base64(),
+                name = %name,
+                "configured peer"
+            );
+        }
+    }
     let listen_port = listen_addr.port();
     let control = move |req: crate::control::Request| {
         enum Action {
             Reload {
                 checked: Result<Vec<String>, String>,
                 peers: Vec<PeerConfig>,
+                names: HashMap<PublicKey, String>,
+                renamed: Vec<(PublicKey, Option<String>, Option<String>)>,
             },
             ReloadDryRun(Result<Vec<String>, String>),
             Show(crate::control::ConfigSnapshot),
@@ -90,10 +105,20 @@ pub async fn up(
             crate::control::Request::Reload(new) => {
                 let checked = crate::control::check(&running, &routes, &new);
                 let peers = peer_configs(&new.peers);
-                if checked.is_ok() {
+                let names = peer_names(&new.peers);
+                let renamed = if checked.is_ok() {
+                    let renamed = changed_names(&running.peers, &new.peers);
                     running.peers = new.peers;
+                    renamed
+                } else {
+                    Vec::new()
+                };
+                Action::Reload {
+                    checked,
+                    peers,
+                    names,
+                    renamed,
                 }
-                Action::Reload { checked, peers }
             }
             crate::control::Request::ReloadDryRun(new) => {
                 let checked = crate::control::check(&running, &routes, &new).map(|mut notes| {
@@ -116,10 +141,16 @@ pub async fn up(
             )),
         };
         let commands = commands.clone();
+        let names_tx = names_tx.clone();
         async move {
             let gone = || "the tunnel is shutting down".to_string();
             match action {
-                Action::Reload { checked, peers } => {
+                Action::Reload {
+                    checked,
+                    peers,
+                    names,
+                    renamed,
+                } => {
                     let mut notes = checked?;
                     let (reply, changes) = oneshot::channel();
                     commands
@@ -127,6 +158,15 @@ pub async fn up(
                         .await
                         .map_err(|_| gone())?;
                     let c = changes.await.map_err(|_| gone())?;
+                    names_tx.send_replace(names);
+                    for (pk, old_name, new_name) in renamed {
+                        tracing::info!(
+                            peer = %pk.to_base64(),
+                            old_name = old_name.as_deref().unwrap_or(""),
+                            name = new_name.as_deref().unwrap_or(""),
+                            "renamed peer"
+                        );
+                    }
                     tracing::info!(
                         added = c.added,
                         removed = c.removed,
@@ -209,6 +249,25 @@ fn peer_configs(peers: &[config::Peer]) -> Vec<PeerConfig> {
             persistent_keepalive: p
                 .persistent_keepalive
                 .map(|s| Duration::from_secs(s.into())),
+        })
+        .collect()
+}
+
+fn peer_names(peers: &[config::Peer]) -> HashMap<PublicKey, String> {
+    peers
+        .iter()
+        .filter_map(|p| p.name.as_ref().map(|n| (p.public_key.clone(), n.clone())))
+        .collect()
+}
+
+fn changed_names(
+    old: &[config::Peer],
+    new: &[config::Peer],
+) -> Vec<(PublicKey, Option<String>, Option<String>)> {
+    new.iter()
+        .filter_map(|np| {
+            let op = old.iter().find(|op| op.public_key == np.public_key)?;
+            (op.name != np.name).then(|| (np.public_key.clone(), op.name.clone(), np.name.clone()))
         })
         .collect()
 }

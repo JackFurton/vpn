@@ -17,6 +17,7 @@ pub const DEFAULT_MTU: u16 = 1420;
 /// IPv6 requires every link to carry 1280-byte packets.
 pub const MIN_MTU: u16 = 1280;
 pub const MAX_MTU: u16 = 9000;
+pub const MAX_PEER_NAME_LEN: usize = 64;
 
 #[derive(Debug)]
 pub struct Config {
@@ -39,6 +40,7 @@ pub struct Interface {
 
 #[derive(Debug)]
 pub struct Peer {
+    pub name: Option<String>,
     pub public_key: PublicKey,
     pub endpoint: Option<SocketAddr>,
     pub allowed_ips: Vec<IpNet>,
@@ -78,6 +80,16 @@ pub enum ConfigError {
     },
     #[error("peer {index}: persistent_keepalive 0 isn't valid, leave it out to disable")]
     ZeroKeepalive { index: usize },
+    #[error(
+        "peer {index}: invalid name {name:?} (must be 1..={MAX_PEER_NAME_LEN} ASCII alphanumeric, '-', '_', or '.')"
+    )]
+    InvalidPeerName { index: usize, name: String },
+    #[error("peers {first} and {second} have the same name {name:?}")]
+    DuplicatePeerName {
+        first: usize,
+        second: usize,
+        name: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -103,6 +115,7 @@ struct RawInterface {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPeer {
+    name: Option<String>,
     public_key: String,
     endpoint: Option<SocketAddr>,
     #[serde(default)]
@@ -209,7 +222,23 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
                 });
             }
         }
+        if let Some(name) = p.name.as_deref() {
+            if !valid_peer_name(name) {
+                return Err(ConfigError::InvalidPeerName {
+                    index,
+                    name: name.to_owned(),
+                });
+            }
+            if let Some(first) = peers.iter().position(|q| q.name.as_deref() == Some(name)) {
+                return Err(ConfigError::DuplicatePeerName {
+                    first,
+                    second: index,
+                    name: name.to_owned(),
+                });
+            }
+        }
         peers.push(Peer {
+            name: p.name,
             public_key,
             endpoint: p.endpoint,
             allowed_ips: p.allowed_ips,
@@ -228,6 +257,14 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
         },
         peers,
     })
+}
+
+fn valid_peer_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PEER_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 #[cfg(unix)]
@@ -430,5 +467,25 @@ mod tests {
         let minimal = Config::parse(&config("")).unwrap().format_summary();
         assert!(minimal.contains("listen port: random\n"), "{minimal}");
         assert!(minimal.contains("peers: 0\n"), "{minimal}");
+    }
+
+    #[test]
+    fn validates_peer_names() {
+        let p = |name: &str| {
+            format!(
+                "[[peer]]\nname = \"{name}\"\npublic_key = \"{}\"\n",
+                key().public.to_base64()
+            )
+        };
+        let c = Config::parse(&config(&p("laptop-1_home.local"))).unwrap();
+        assert_eq!(c.peers[0].name.as_deref(), Some("laptop-1_home.local"));
+
+        assert!(err(&config(&p(""))).contains("invalid name"));
+        assert!(err(&config(&p("bad name"))).contains("invalid name"));
+        assert!(err(&config(&p(&"a".repeat(MAX_PEER_NAME_LEN + 1)))).contains("invalid name"));
+        assert!(
+            err(&config(&format!("{}{}", p("laptop"), p("laptop"))))
+                .contains("same name \"laptop\"")
+        );
     }
 }

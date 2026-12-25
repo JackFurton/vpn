@@ -7,7 +7,7 @@ use std::io;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 use vpn_proto::device::{Dest, Device, Outbox, PeerChanges, PeerConfig, Stats};
 use vpn_proto::session::Session;
@@ -59,7 +59,7 @@ pub async fn run(
     udp: &Udp,
     mtu: usize,
     threads: usize,
-    metrics: Option<watch::Sender<String>>,
+    metrics: Option<crate::metrics::Publisher>,
     mut commands: mpsc::Receiver<Command>,
     mut on_endpoints: impl FnMut(Vec<IpAddr>),
     shutdown: impl Future<Output = ()>,
@@ -110,10 +110,10 @@ pub async fn run(
             _ = ticker.tick() => {
                 let now = Instant::now();
                 device.tick(now, &mut tick_out);
-                if let Some(tx) = &metrics
+                if let Some(publisher) = &metrics
                     && last_publish.is_none_or(|t| now - t >= METRICS_EVERY)
                 {
-                    tx.send_replace(crate::metrics::render(&device.stats(now)));
+                    publisher.publish(&device.stats(now));
                     last_publish = Some(now);
                 }
                 send(&tick_out, tun, udp, max_segments, &mut tun_tx).await;
