@@ -56,17 +56,8 @@ systemctl daemon-reload
 
 echo "== start"
 systemctl start "$UNIT"
-for _ in $(seq 50); do
-  systemctl is-active --quiet "$UNIT" && ip link show vpntest > /dev/null 2>&1 && break
-  sleep 0.1
-done
 systemctl is-active --quiet "$UNIT"
 ip -br addr show vpntest | grep -q 10.99.0.2/24
-# Give vpnd a moment past "tunnel up" to drop its last capability.
-for _ in $(seq 50); do
-  journalctl -u "$UNIT" -o cat | grep -q "dropped privileges" && break
-  sleep 0.1
-done
 
 echo "== running unprivileged"
 pid=$(systemctl show -p MainPID --value "$UNIT")

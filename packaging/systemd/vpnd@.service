@@ -7,7 +7,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=exec
+Type=notify
 # systemd reads the root-only config and hands the service a private copy,
 # so the service user never needs access to /etc/vpnd.
 LoadCredential=config:/etc/vpnd/%i.toml
