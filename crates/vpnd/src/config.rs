@@ -126,6 +126,37 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         validate(toml::from_str(text)?)
     }
+
+    pub fn format_summary(&self) -> String {
+        use std::fmt::Write as _;
+
+        let i = &self.interface;
+        let addrs = i
+            .addresses
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut out = String::new();
+        let _ = writeln!(out, "config ok");
+        let _ = writeln!(
+            out,
+            "public key: {}",
+            i.private_key.public_key().to_base64()
+        );
+        let _ = writeln!(out, "addresses: {addrs}");
+        match i.listen_port {
+            Some(port) => {
+                let _ = writeln!(out, "listen port: {port}");
+            }
+            None => {
+                let _ = writeln!(out, "listen port: random");
+            }
+        }
+        let _ = writeln!(out, "mtu: {}", i.mtu);
+        let _ = writeln!(out, "peers: {}", self.peers.len());
+        out
+    }
 }
 
 fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
@@ -372,5 +403,32 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(permission_warning(&path).is_none());
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn formats_summary() {
+        let kp = key();
+        let peer_pub = key().public;
+        let text = format!(
+            "[interface]\nprivate_key = \"{}\"\nlisten_port = 51820\naddresses = [\"10.8.0.1/24\", \"fd08::1/64\"]\n\n[[peer]]\npublic_key = \"{}\"\nallowed_ips = [\"10.8.0.2/32\"]\n",
+            kp.private.to_base64(),
+            peer_pub.to_base64()
+        );
+        let summary = Config::parse(&text).unwrap().format_summary();
+        assert!(summary.contains("config ok\n"), "{summary}");
+        assert!(
+            summary.contains(&format!("public key: {}\n", kp.public.to_base64())),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("addresses: 10.8.0.1/24, fd08::1/64\n"),
+            "{summary}"
+        );
+        assert!(summary.contains("listen port: 51820\n"), "{summary}");
+        assert!(summary.contains("peers: 1\n"), "{summary}");
+
+        let minimal = Config::parse(&config("")).unwrap().format_summary();
+        assert!(minimal.contains("listen port: random\n"), "{minimal}");
+        assert!(minimal.contains("peers: 0\n"), "{minimal}");
     }
 }

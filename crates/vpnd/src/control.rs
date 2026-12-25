@@ -24,7 +24,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use vpn_proto::device::Stats;
+use vpn_proto::device::{PeerChanges, Stats};
 use vpn_proto::keys::PublicKey;
 use zeroize::Zeroizing;
 
@@ -53,6 +53,7 @@ pub fn default_path(interface: &str) -> PathBuf {
 
 pub enum Request {
     Reload(Config),
+    ReloadDryRun(Config),
     Show,
 }
 
@@ -261,12 +262,18 @@ fn parse(text: &str) -> Result<Request, String> {
     if text == "show" || text == "show\n" {
         return Ok(Request::Show);
     }
-    let Some(("reload", config)) = text.split_once('\n') else {
+    let Some((cmd, config)) = text.split_once('\n') else {
         return Err("unknown request".into());
     };
-    Config::parse(config)
-        .map(Request::Reload)
-        .map_err(|e| e.to_string())
+    match cmd {
+        "reload" => Config::parse(config)
+            .map(Request::Reload)
+            .map_err(|e| e.to_string()),
+        "reload-dry-run" => Config::parse(config)
+            .map(Request::ReloadDryRun)
+            .map_err(|e| e.to_string()),
+        _ => Err("unknown request".into()),
+    }
 }
 
 async fn exchange(path: &Path, request: &[u8]) -> Result<Vec<String>> {
@@ -298,6 +305,33 @@ async fn exchange_stream(
 pub async fn reload(path: &Path, config: &str) -> Result<Vec<String>> {
     let request = Zeroizing::new(format!("reload\n{config}"));
     exchange(path, request.as_bytes()).await
+}
+
+/// Sends `config` to the daemon at `path` and returns what a reload would
+/// change without applying it.
+pub async fn reload_dry_run(path: &Path, config: &str) -> Result<Vec<String>> {
+    let request = Zeroizing::new(format!("reload-dry-run\n{config}"));
+    exchange(path, request.as_bytes()).await
+}
+
+/// Counts peers added, removed, and kept between `running` and `new`,
+/// matching `Device::set_peers` (peers are keyed by public key).
+pub fn peer_changes(running: &Config, new: &Config) -> PeerChanges {
+    use std::collections::HashSet;
+
+    let old: HashSet<&PublicKey> = running.peers.iter().map(|p| &p.public_key).collect();
+    let mut changes = PeerChanges::default();
+    let mut kept = 0usize;
+    for p in &new.peers {
+        if old.contains(&p.public_key) {
+            kept += 1;
+        } else {
+            changes.added += 1;
+        }
+    }
+    changes.kept = kept;
+    changes.removed = old.len() - kept;
+    changes
 }
 
 /// Queries live tunnel and peer status from the daemon at `path`.
@@ -609,6 +643,9 @@ mod tests {
             async move {
                 match req {
                     Request::Reload(c) => Ok(vec![format!("{} peers", c.peers.len())]),
+                    Request::ReloadDryRun(c) => {
+                        Ok(vec![format!("dry run: {} peers", c.peers.len())])
+                    }
                     Request::Show => Ok(vec![serde_json::to_string(&expected).unwrap()]),
                 }
             }
@@ -619,6 +656,10 @@ mod tests {
             peer("10.9.0.2/32")
         );
         assert_eq!(reload(&path, &text).await.unwrap(), ["1 peers"]);
+        assert_eq!(
+            reload_dry_run(&path, &text).await.unwrap(),
+            ["dry run: 1 peers"]
+        );
         assert_eq!(show(&path).await.unwrap(), expected);
         let bad = reload(&path, "[interface]\n").await.unwrap_err();
         assert!(bad.to_string().contains("private_key"), "{bad}");
@@ -648,7 +689,7 @@ mod tests {
             let expected = expected_clone.clone();
             async move {
                 match req {
-                    Request::Reload(_) => Ok(vec![]),
+                    Request::Reload(_) | Request::ReloadDryRun(_) => Ok(vec![]),
                     Request::Show => Ok(vec![serde_json::to_string(&expected).unwrap()]),
                 }
             }
@@ -720,5 +761,29 @@ mod tests {
             rendered.contains("transfer: 2.00 KiB received, 1.50 MiB sent (10 rx, 20 tx packets)")
         );
         assert!(rendered.contains("persistent keepalive: every 25 seconds"));
+    }
+
+    #[test]
+    fn counts_peer_changes() {
+        let key = KeyPair::generate().unwrap().private.to_base64();
+        let a = KeyPair::generate().unwrap().public.to_base64();
+        let b = KeyPair::generate().unwrap().public.to_base64();
+        let c = KeyPair::generate().unwrap().public.to_base64();
+        let p = |pk: &str, ip: &str| {
+            format!("[[peer]]\npublic_key = \"{pk}\"\nallowed_ips = [\"{ip}\"]\n")
+        };
+
+        let running = config(
+            &key,
+            &format!("{}{}", p(&a, "10.9.0.2/32"), p(&b, "10.9.0.3/32")),
+        );
+        let next = config(
+            &key,
+            &format!("{}{}", p(&b, "10.9.0.3/32"), p(&c, "10.9.0.4/32")),
+        );
+        let changes = peer_changes(&running, &next);
+        assert_eq!(changes.added, 1);
+        assert_eq!(changes.removed, 1);
+        assert_eq!(changes.kept, 1);
     }
 }
