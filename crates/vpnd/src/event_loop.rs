@@ -44,7 +44,11 @@ const INLINE_BYTES: usize = if cfg!(test) { 1 } else { 8 * 1024 };
 
 /// Requests to a running device, from the control socket.
 pub enum Command {
-    SetPeers(Vec<PeerConfig>, oneshot::Sender<PeerChanges>),
+    SetPeers {
+        peers: Vec<PeerConfig>,
+        hostnames: crate::resolve::HostnameMap,
+        reply: oneshot::Sender<PeerChanges>,
+    },
     Stats(oneshot::Sender<Stats>),
 }
 
@@ -60,6 +64,7 @@ pub async fn run(
     mtu: usize,
     threads: usize,
     metrics: Option<crate::metrics::Publisher>,
+    mut resolver: crate::resolve::HostResolver,
     mut commands: mpsc::Receiver<Command>,
     mut on_endpoints: impl FnMut(Vec<IpAddr>),
     shutdown: impl Future<Output = ()>,
@@ -97,7 +102,8 @@ pub async fn run(
             },
             Some((seq, out)) = pipeline.done.recv() => pipeline.crypto_done(seq, out),
             Some(command) = commands.recv() => match command {
-                Command::SetPeers(peers, reply) => {
+                Command::SetPeers { peers, hostnames, reply } => {
+                    resolver.set_hostnames(hostnames);
                     let _ = reply.send(device.set_peers(peers));
                     if device.take_endpoints_changed() {
                         on_endpoints(device.endpoints().map(|e| e.ip()).collect());
@@ -107,9 +113,26 @@ pub async fn run(
                     let _ = reply.send(device.stats(Instant::now()));
                 }
             },
+            (key, host, port, res) = resolver.recv() => {
+                if let Some((key, addr)) = resolver.finish(key, &host, port, res)
+                    && device.set_peer_endpoint(&key, addr)
+                {
+                    tracing::info!(
+                        peer = %key.to_base64(),
+                        host,
+                        port,
+                        endpoint = %addr,
+                        "re-resolved peer endpoint"
+                    );
+                    if device.take_endpoints_changed() {
+                        on_endpoints(device.endpoints().map(|e| e.ip()).collect());
+                    }
+                }
+            }
             _ = ticker.tick() => {
                 let now = Instant::now();
                 device.tick(now, &mut tick_out);
+                resolver.check_stalled(device.stalled_peers(now, crate::resolve::STALL_AFTER), now);
                 if let Some(publisher) = &metrics
                     && last_publish.is_none_or(|t| now - t >= METRICS_EVERY)
                 {
@@ -310,6 +333,10 @@ mod tests {
                 1420,
                 threads,
                 None,
+                crate::resolve::HostResolver::new(
+                    std::collections::HashMap::new(),
+                    crate::resolve::system_lookup(),
+                ),
                 command_rx,
                 |_| {},
                 async {
@@ -401,7 +428,11 @@ mod tests {
 
         let (reply, changes) = oneshot::channel();
         b.commands
-            .send(Command::SetPeers(vec![], reply))
+            .send(Command::SetPeers {
+                peers: vec![],
+                hostnames: std::collections::HashMap::new(),
+                reply,
+            })
             .await
             .unwrap();
         assert_eq!(changes.await.unwrap().removed, 1);
@@ -459,6 +490,79 @@ mod tests {
             assert_eq!(&next(&mut b).await, p);
         }
         sending.await.unwrap();
+        stop([a, b]).await;
+    }
+
+    #[tokio::test]
+    async fn resolves_missing_hostname_endpoint_and_brings_tunnel_up() {
+        let (ka, kb) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
+        let udp_a = Udp::bind(0, None).unwrap();
+        let udp_b = Udp::bind(0, None).unwrap();
+        let b_port = udp_b.local_addr().unwrap().port();
+
+        let mut a_dev = Device::new(ka.private, 1420);
+        a_dev.add_peer(PeerConfig {
+            public_key: kb.public.clone(),
+            // Simulate a startup DNS failure: no endpoint yet, keepalive set.
+            endpoint: None,
+            allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
+            persistent_keepalive: Some(Duration::from_secs(1)),
+        });
+        let mut b_dev = Device::new(kb.private, 1420);
+        b_dev.add_peer(PeerConfig {
+            public_key: ka.public,
+            endpoint: None,
+            allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
+            persistent_keepalive: None,
+        });
+
+        let mut hostnames = std::collections::HashMap::new();
+        hostnames.insert(kb.public, ("peer.example.test".into(), b_port));
+        let lookup: crate::resolve::LookupFn = std::sync::Arc::new(move |_, port| {
+            Box::pin(async move { Ok(SocketAddr::from(([127, 0, 0, 1], port))) })
+        });
+        let resolver =
+            crate::resolve::HostResolver::with_cooldown(hostnames, lookup, Duration::from_secs(1));
+
+        let (inject_a, from_a) = mpsc::channel(16);
+        let (to_a, delivered_a) = mpsc::channel(16);
+        let (stop_a, stopped_a) = oneshot::channel();
+        let (commands_a, cmd_rx_a) = mpsc::channel(1);
+        let task_a = tokio::spawn(async move {
+            let tun = ChannelTun {
+                from_kernel: Mutex::new(from_a),
+                to_kernel: to_a,
+            };
+            run(
+                a_dev,
+                &tun,
+                &udp_a,
+                1420,
+                1,
+                None,
+                resolver,
+                cmd_rx_a,
+                |_| {},
+                async {
+                    let _ = stopped_a.await;
+                },
+            )
+            .await
+        });
+        let a = Side {
+            inject: inject_a,
+            delivered: delivered_a,
+            stop: stop_a,
+            commands: commands_a,
+            task: task_a,
+        };
+        let mut b = spawn(b_dev, udp_b, 1);
+
+        let ping = ipv4([10, 0, 0, 1], [10, 0, 0, 2]);
+        // Wait briefly for the tick to resolve peer.example.test -> 127.0.0.1:b_port.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        a.inject.send(ping.clone()).await.unwrap();
+        assert_eq!(next(&mut b).await, ping);
         stop([a, b]).await;
     }
 }

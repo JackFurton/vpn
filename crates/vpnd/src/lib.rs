@@ -5,6 +5,7 @@ pub mod dns;
 pub mod event_loop;
 pub mod metrics;
 pub mod privdrop;
+pub mod resolve;
 pub mod routes;
 pub mod systemd;
 pub mod tun;

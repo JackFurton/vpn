@@ -21,7 +21,7 @@ cleanup() {
     ip netns pids $ns 2>/dev/null | xargs -r kill 2>/dev/null || true
     ip netns del $ns 2>/dev/null || true
   done
-  rm -rf "$WORK"
+  rm -rf /etc/netns/vpn-b "$WORK"
   exit $status
 }
 trap cleanup EXIT
@@ -65,6 +65,9 @@ public_key = "$c_pub"
 allowed_ips = ["10.8.0.3/32"]
 CONF
 
+mkdir -p /etc/netns/vpn-b
+echo "172.31.0.1 vpn-a.test" > /etc/netns/vpn-b/hosts
+
 cat > "$WORK/b.toml" <<CONF
 [interface]
 private_key = "$b_priv"
@@ -72,7 +75,7 @@ addresses = ["10.8.0.2/24"]
 
 [[peer]]
 public_key = "$a_pub"
-endpoint = "172.31.0.1:51820"
+endpoint = "vpn-a.test:51820"
 allowed_ips = ["0.0.0.0/0"]
 CONF
 
@@ -151,6 +154,7 @@ assert sum(p["tx_bytes"] for p in s["peers"]) >= 1_000_000, s
 
 echo "== vpnd check and reload --dry-run"
 "$VPND" check -c "$WORK/a.toml" | tee /dev/stderr | grep -q "^peers: 2$"
+"$VPND" check -c "$WORK/b.toml" | tee /dev/stderr | grep -q "^peers: 1$"
 printf '[interface]\nprivate_key = "nope"\n' > "$WORK/bad.toml"
 if "$VPND" check -c "$WORK/bad.toml" 2>/dev/null; then echo "check accepted bad config"; exit 1; fi
 d_priv=$(key private); d_pub=$(echo "$d_priv" | "$VPND" pubkey)

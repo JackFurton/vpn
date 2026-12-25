@@ -4,9 +4,11 @@
 //! turns them into typed values and checks the things serde can't, so every
 //! error can name the peer it's about.
 
+use std::fmt;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::str::FromStr;
 
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -18,6 +20,90 @@ pub const DEFAULT_MTU: u16 = 1420;
 pub const MIN_MTU: u16 = 1280;
 pub const MAX_MTU: u16 = 9000;
 pub const MAX_PEER_NAME_LEN: usize = 64;
+
+/// A peer endpoint: either a literal IP:port (IPv6 bracketed) or a hostname:port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    Addr(SocketAddr),
+    Host { host: String, port: u16 },
+}
+
+impl Endpoint {
+    pub fn as_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Addr(addr) => Some(*addr),
+            Self::Host { .. } => None,
+        }
+    }
+
+    pub fn as_host(&self) -> Option<(&str, u16)> {
+        match self {
+            Self::Host { host, port } => Some((host.as_str(), *port)),
+            Self::Addr(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Addr(addr) => write!(f, "{addr}"),
+            Self::Host { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
+impl FromStr for Endpoint {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Ok(addr) = s.parse::<SocketAddr>() {
+            if addr.port() == 0 {
+                return Err("port 0 isn't valid".into());
+            }
+            return Ok(Self::Addr(addr));
+        }
+        let Some((host, port_str)) = s.rsplit_once(':') else {
+            return Err("expected ip:port or host:port".into());
+        };
+        if host.is_empty() {
+            return Err("missing host".into());
+        }
+        if host.starts_with('[') || host.ends_with(']') {
+            return Err("invalid bracketed IPv6 endpoint".into());
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| format!("invalid port {port_str:?}"))?;
+        if port == 0 {
+            return Err("port 0 isn't valid".into());
+        }
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if trimmed.is_empty() || trimmed.len() > 253 {
+            return Err(format!("invalid hostname {host:?}"));
+        }
+        // Reject malformed numeric IPv4 literals like 999.999.999.999:51820.
+        if trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return Err(format!("invalid IP address {host:?}"));
+        }
+        for label in trimmed.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(format!("invalid hostname {host:?}"));
+            }
+        }
+        Ok(Self::Host {
+            host: host.to_owned(),
+            port,
+        })
+    }
+}
 
 #[derive(Debug)]
 pub struct Config {
@@ -38,11 +124,11 @@ pub struct Interface {
     pub dns: Vec<IpAddr>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Peer {
     pub name: Option<String>,
     pub public_key: PublicKey,
-    pub endpoint: Option<SocketAddr>,
+    pub endpoint: Option<Endpoint>,
     pub allowed_ips: Vec<IpNet>,
     pub persistent_keepalive: Option<u16>,
 }
@@ -90,6 +176,12 @@ pub enum ConfigError {
         second: usize,
         name: String,
     },
+    #[error("peer {index}: endpoint {endpoint:?}: {reason}")]
+    InvalidEndpoint {
+        index: usize,
+        endpoint: String,
+        reason: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -117,7 +209,7 @@ struct RawInterface {
 struct RawPeer {
     name: Option<String>,
     public_key: String,
-    endpoint: Option<SocketAddr>,
+    endpoint: Option<String>,
     #[serde(default)]
     allowed_ips: Vec<IpNet>,
     persistent_keepalive: Option<u16>,
@@ -167,7 +259,16 @@ impl Config {
             }
         }
         let _ = writeln!(out, "mtu: {}", i.mtu);
-        let _ = writeln!(out, "peers: {}", self.peers.len());
+        let names: Vec<&str> = self
+            .peers
+            .iter()
+            .filter_map(|p| p.name.as_deref())
+            .collect();
+        if names.is_empty() {
+            let _ = writeln!(out, "peers: {}", self.peers.len());
+        } else {
+            let _ = writeln!(out, "peers: {} ({})", self.peers.len(), names.join(", "));
+        }
         out
     }
 }
@@ -237,10 +338,21 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
                 });
             }
         }
+        let endpoint = p
+            .endpoint
+            .map(|raw| {
+                raw.parse::<Endpoint>()
+                    .map_err(|reason| ConfigError::InvalidEndpoint {
+                        index,
+                        endpoint: raw,
+                        reason,
+                    })
+            })
+            .transpose()?;
         peers.push(Peer {
             name: p.name,
             public_key,
-            endpoint: p.endpoint,
+            endpoint,
             allowed_ips: p.allowed_ips,
             persistent_keepalive: p.persistent_keepalive,
         });
@@ -327,7 +439,10 @@ mod tests {
         assert_eq!(c.peers.len(), 1);
         let p = &c.peers[0];
         assert_eq!(p.public_key, pk);
-        assert_eq!(p.endpoint, Some("203.0.113.5:51820".parse().unwrap()));
+        assert_eq!(
+            p.endpoint,
+            Some(Endpoint::Addr("203.0.113.5:51820".parse().unwrap()))
+        );
         assert_eq!(p.allowed_ips.len(), 2);
         assert_eq!(p.persistent_keepalive, Some(25));
     }
@@ -464,9 +579,66 @@ mod tests {
         assert!(summary.contains("listen port: 51820\n"), "{summary}");
         assert!(summary.contains("peers: 1\n"), "{summary}");
 
+        let named_text = format!(
+            "[interface]\nprivate_key = \"{}\"\naddresses = [\"10.8.0.1/24\"]\n\n[[peer]]\nname = \"laptop\"\npublic_key = \"{}\"\n\n[[peer]]\nname = \"phone\"\npublic_key = \"{}\"\n",
+            kp.private.to_base64(),
+            key().public.to_base64(),
+            key().public.to_base64()
+        );
+        let named_summary = Config::parse(&named_text).unwrap().format_summary();
+        assert!(
+            named_summary.contains("peers: 2 (laptop, phone)\n"),
+            "{named_summary}"
+        );
+
         let minimal = Config::parse(&config("")).unwrap().format_summary();
         assert!(minimal.contains("listen port: random\n"), "{minimal}");
         assert!(minimal.contains("peers: 0\n"), "{minimal}");
+    }
+
+    #[test]
+    fn parses_and_validates_hostname_endpoints() {
+        let ep = |raw: &str| {
+            format!(
+                "[[peer]]\npublic_key = \"{}\"\nendpoint = \"{raw}\"\n",
+                key().public.to_base64()
+            )
+        };
+        let c = Config::parse(&config(&ep("vpn.example.com:51820"))).unwrap();
+        assert_eq!(
+            c.peers[0].endpoint,
+            Some(Endpoint::Host {
+                host: "vpn.example.com".into(),
+                port: 51820
+            })
+        );
+        let c = Config::parse(&config(&ep("localhost.:51820"))).unwrap();
+        assert_eq!(
+            c.peers[0].endpoint,
+            Some(Endpoint::Host {
+                host: "localhost.".into(),
+                port: 51820
+            })
+        );
+        let c = Config::parse(&config(&ep("[2001:db8::1]:51820"))).unwrap();
+        assert!(matches!(c.peers[0].endpoint, Some(Endpoint::Addr(_))));
+
+        for bad in [
+            "vpn.example.com",
+            "vpn.example.com:0",
+            "203.0.113.5:0",
+            ":51820",
+            "vpn..example.com:51820",
+            "-bad.example.com:51820",
+            "bad-.example.com:51820",
+            "bad host:51820",
+            "999.999.999.999:51820",
+            "[::1:51820",
+            "[vpn.example.com]:51820",
+            "[::1]:notaport",
+        ] {
+            assert!(err(&config(&ep(bad))).contains("endpoint"), "{bad}");
+        }
     }
 
     #[test]

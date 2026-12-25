@@ -2,16 +2,18 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use tokio::sync::{mpsc, oneshot};
-use vpn_proto::device::{Device, PeerConfig};
+use vpn_proto::device::Device;
 use vpn_proto::keys::PublicKey;
 
 use crate::config::{self, Config};
 use crate::event_loop::{self, Command};
+use crate::resolve::{HostResolver, HostnameMap, resolve_peers, system_lookup};
 use crate::tun::Tun;
 use crate::udp::Udp;
 
@@ -25,11 +27,17 @@ pub async fn up(
     let iface = &config.interface;
     let mtu = usize::from(iface.mtu);
 
+    let lookup = system_lookup();
+    let (initial_peers, initial_hostnames) =
+        resolve_peers(&config.peers, &HashMap::new(), &lookup).await;
     let mut device = Device::new(iface.private_key.clone(), mtu);
-    device.set_peers(peer_configs(&config.peers));
+    device.set_peers(initial_peers);
 
     let port = iface.listen_port.unwrap_or(0);
-    let routes = crate::routes::plan(&config);
+    let mut routes = crate::routes::plan(&config);
+    // Include resolved hostname endpoints so macOS pins their host routes
+    // before installing the default-route split.
+    routes.endpoints = device.endpoints().map(|e| e.ip()).collect();
     // Linux steers around the tunnel by socket mark; macOS uses host routes.
     let mark = (cfg!(target_os = "linux") && routes.has_default()).then_some(crate::routes::FWMARK);
     let udp = Udp::bind(port, mark).with_context(|| format!("binding UDP port {port}"))?;
@@ -90,12 +98,13 @@ pub async fn up(
         }
     }
     let listen_port = listen_addr.port();
+    let loop_lookup = Arc::clone(&lookup);
+    let last_hostnames: Arc<Mutex<HostnameMap>> = Arc::new(Mutex::new(initial_hostnames.clone()));
     let control = move |req: crate::control::Request| {
         enum Action {
             Reload {
                 checked: Result<Vec<String>, String>,
-                peers: Vec<PeerConfig>,
-                names: HashMap<PublicKey, String>,
+                new_peers: Vec<config::Peer>,
                 renamed: Vec<(PublicKey, Option<String>, Option<String>)>,
             },
             ReloadDryRun(Result<Vec<String>, String>),
@@ -104,19 +113,16 @@ pub async fn up(
         let action = match req {
             crate::control::Request::Reload(new) => {
                 let checked = crate::control::check(&running, &routes, &new);
-                let peers = peer_configs(&new.peers);
-                let names = peer_names(&new.peers);
                 let renamed = if checked.is_ok() {
                     let renamed = changed_names(&running.peers, &new.peers);
-                    running.peers = new.peers;
+                    running.peers = new.peers.clone();
                     renamed
                 } else {
                     Vec::new()
                 };
                 Action::Reload {
                     checked,
-                    peers,
-                    names,
+                    new_peers: new.peers,
                     renamed,
                 }
             }
@@ -142,19 +148,47 @@ pub async fn up(
         };
         let commands = commands.clone();
         let names_tx = names_tx.clone();
+        let lookup = Arc::clone(&lookup);
+        let last_hostnames = Arc::clone(&last_hostnames);
         async move {
             let gone = || "the tunnel is shutting down".to_string();
             match action {
                 Action::Reload {
                     checked,
-                    peers,
-                    names,
+                    new_peers,
                     renamed,
                 } => {
                     let mut notes = checked?;
+                    // Preserve resolved addresses for unchanged hostnames so
+                    // reload doesn't drop a live/roamed endpoint or stall.
+                    let existing = {
+                        let (reply, stats) = oneshot::channel();
+                        commands
+                            .send(Command::Stats(reply))
+                            .await
+                            .map_err(|_| gone())?;
+                        let stats = stats.await.map_err(|_| gone())?;
+                        let prev_hosts = last_hostnames.lock().unwrap().clone();
+                        let mut map: HashMap<PublicKey, (String, u16, SocketAddr)> = HashMap::new();
+                        for ps in stats.peers {
+                            if let (Some((h, port)), Some(addr)) =
+                                (prev_hosts.get(&ps.public_key), ps.endpoint)
+                            {
+                                map.insert(ps.public_key, (h.clone(), *port, addr));
+                            }
+                        }
+                        map
+                    };
+                    let names = peer_names(&new_peers);
+                    let (peers, hostnames) = resolve_peers(&new_peers, &existing, &lookup).await;
+                    *last_hostnames.lock().unwrap() = hostnames.clone();
                     let (reply, changes) = oneshot::channel();
                     commands
-                        .send(Command::SetPeers(peers, reply))
+                        .send(Command::SetPeers {
+                            peers,
+                            hostnames,
+                            reply,
+                        })
                         .await
                         .map_err(|_| gone())?;
                     let c = changes.await.map_err(|_| gone())?;
@@ -214,6 +248,7 @@ pub async fn up(
     } else {
         1
     };
+    let resolver = HostResolver::new(initial_hostnames, loop_lookup);
     let result = event_loop::run(
         device,
         &tun,
@@ -221,6 +256,7 @@ pub async fn up(
         mtu,
         threads,
         metrics,
+        resolver,
         command_rx,
         on_endpoints,
         shutdown,
@@ -237,20 +273,6 @@ pub async fn up(
     // Dropping the TUN fd removes the interface and its routes.
     tracing::info!(interface = tun.name(), "tunnel down");
     Ok(())
-}
-
-fn peer_configs(peers: &[config::Peer]) -> Vec<PeerConfig> {
-    peers
-        .iter()
-        .map(|p| PeerConfig {
-            public_key: p.public_key.clone(),
-            endpoint: p.endpoint,
-            allowed_ips: p.allowed_ips.clone(),
-            persistent_keepalive: p
-                .persistent_keepalive
-                .map(|s| Duration::from_secs(s.into())),
-        })
-        .collect()
 }
 
 fn peer_names(peers: &[config::Peer]) -> HashMap<PublicKey, String> {
