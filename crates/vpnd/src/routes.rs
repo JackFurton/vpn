@@ -72,7 +72,7 @@ pub fn plan(config: &Config) -> Plan {
     p.endpoints = config
         .peers
         .iter()
-        .filter_map(|peer| peer.endpoint.map(|e| e.ip()))
+        .filter_map(|peer| peer.endpoint.as_ref()?.as_addr().map(|e| e.ip()))
         .collect();
     p
 }

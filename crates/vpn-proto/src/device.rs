@@ -655,6 +655,37 @@ impl Device {
         self.peers.iter().filter_map(|p| p.endpoint)
     }
 
+    /// Updates a peer's endpoint (for example after re-resolving a hostname).
+    /// Returns whether the endpoint changed.
+    pub fn set_peer_endpoint(&mut self, key: &PublicKey, endpoint: SocketAddr) -> bool {
+        let Some(&i) = self.by_key.get(key) else {
+            return false;
+        };
+        let peer = &mut self.peers[i];
+        if peer.endpoint == Some(endpoint) {
+            peer.configured_endpoint = Some(endpoint);
+            return false;
+        }
+        self.endpoints_changed |= move_endpoint(&mut peer.endpoint, endpoint);
+        peer.configured_endpoint = Some(endpoint);
+        true
+    }
+
+    /// Peers whose current handshake attempt has been running for at least
+    /// `after` without completing, plus peers with no endpoint yet.
+    pub fn stalled_peers(&self, now: Instant, after: Duration) -> Vec<PublicKey> {
+        self.peers
+            .iter()
+            .filter(|p| {
+                p.endpoint.is_none()
+                    || p.attempt
+                        .as_ref()
+                        .is_some_and(|a| now.saturating_duration_since(a.first_sent) >= after)
+            })
+            .map(|p| p.public_key.clone())
+            .collect()
+    }
+
     pub fn stats(&self, now: Instant) -> Stats {
         Stats {
             peers: self
@@ -2158,5 +2189,29 @@ mod tests {
         net.a.set_peers(vec![b]);
         assert_eq!(net.a.peers[0].endpoint, Some(elsewhere));
         assert!(net.a.take_endpoints_changed());
+    }
+
+    #[test]
+    fn stalled_peers_and_set_peer_endpoint() {
+        let mut net = Net::new();
+        let b_key = net.a.peers[0].public_key.clone();
+        net.a.handle_tun(&to_b(1), net.now, &mut Outbox::new());
+        assert!(
+            net.a
+                .stalled_peers(net.now + Duration::from_secs(10), Duration::from_secs(15))
+                .is_empty()
+        );
+        assert_eq!(
+            net.a
+                .stalled_peers(net.now + Duration::from_secs(15), Duration::from_secs(15)),
+            vec![b_key.clone()]
+        );
+
+        let moved = SocketAddr::from(([198, 51, 100, 2], 51821));
+        assert!(net.a.set_peer_endpoint(&b_key, moved));
+        assert!(net.a.take_endpoints_changed());
+        assert_eq!(net.a.endpoints().collect::<Vec<_>>(), vec![moved]);
+        assert!(!net.a.set_peer_endpoint(&b_key, moved));
+        assert!(!net.a.take_endpoints_changed());
     }
 }
