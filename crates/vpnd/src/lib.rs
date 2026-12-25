@@ -6,5 +6,6 @@ pub mod event_loop;
 pub mod metrics;
 pub mod privdrop;
 pub mod routes;
+pub mod systemd;
 pub mod tun;
 pub mod udp;

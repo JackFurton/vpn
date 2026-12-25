@@ -147,6 +147,7 @@ pub async fn up(
     };
     tracing::info!(path = %control_path.display(), "control socket listening");
     let control_task = tokio::spawn(crate::control::serve(listener, control));
+    crate::systemd::notify_ready();
 
     let on_endpoints = |eps| installed.update_endpoints(eps);
     // Crypto workers pay off where a wakeup brings tens of packets (Linux
@@ -169,6 +170,7 @@ pub async fn up(
         shutdown,
     )
     .await;
+    crate::systemd::notify_stopping();
     control_task.abort();
     // Fails once vpnd has dropped to a user that can't write the socket's
     // directory. The next start replaces it.
