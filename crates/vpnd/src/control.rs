@@ -72,6 +72,8 @@ pub struct Status {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub public_key: String,
     pub endpoint: Option<SocketAddr>,
     pub allowed_ips: Vec<IpNet>,
@@ -85,6 +87,13 @@ pub struct PeerStatus {
     pub handshakes: u64,
 }
 
+struct PeerMeta {
+    public_key: PublicKey,
+    name: Option<String>,
+    allowed_ips: Vec<IpNet>,
+    persistent_keepalive: Option<u16>,
+}
+
 /// Non-secret config metadata snapshotted for a `show` request so the
 /// handler doesn't hold a borrow on `Config` across `.await` or clone the
 /// private key.
@@ -94,7 +103,7 @@ pub struct ConfigSnapshot {
     listen_port: u16,
     addresses: Vec<IpNet>,
     mtu: u16,
-    peers: Vec<(PublicKey, Vec<IpNet>, Option<u16>)>,
+    peers: Vec<PeerMeta>,
 }
 
 impl ConfigSnapshot {
@@ -108,12 +117,11 @@ impl ConfigSnapshot {
             peers: running
                 .peers
                 .iter()
-                .map(|p| {
-                    (
-                        p.public_key.clone(),
-                        p.allowed_ips.clone(),
-                        p.persistent_keepalive,
-                    )
+                .map(|p| PeerMeta {
+                    public_key: p.public_key.clone(),
+                    name: p.name.clone(),
+                    allowed_ips: p.allowed_ips.clone(),
+                    persistent_keepalive: p.persistent_keepalive,
                 })
                 .collect(),
         }
@@ -130,12 +138,13 @@ impl ConfigSnapshot {
             .peers
             .iter()
             .map(|p| {
-                let configured = self.peers.iter().find(|(pk, _, _)| *pk == p.public_key);
+                let configured = self.peers.iter().find(|m| m.public_key == p.public_key);
                 PeerStatus {
+                    name: configured.and_then(|m| m.name.clone()),
                     public_key: p.public_key.to_base64(),
                     endpoint: p.endpoint,
-                    allowed_ips: configured.map_or_else(Vec::new, |(_, ips, _)| ips.clone()),
-                    persistent_keepalive: configured.and_then(|(_, _, ka)| *ka),
+                    allowed_ips: configured.map_or_else(Vec::new, |m| m.allowed_ips.clone()),
+                    persistent_keepalive: configured.and_then(|m| m.persistent_keepalive),
                     has_session: p.has_session,
                     last_handshake_secs: p.since_handshake.map(|d| d.as_secs()),
                     rx_bytes: p.counters.rx_bytes,
@@ -423,7 +432,14 @@ pub fn format_status(status: &Status) -> String {
 
     for peer in &status.peers {
         let _ = writeln!(out);
-        let _ = writeln!(out, "peer: {}", peer.public_key);
+        match &peer.name {
+            Some(name) => {
+                let _ = writeln!(out, "peer: {name} ({})", peer.public_key);
+            }
+            None => {
+                let _ = writeln!(out, "peer: {}", peer.public_key);
+            }
+        }
         if let Some(ep) = peer.endpoint {
             let _ = writeln!(out, "  endpoint: {ep}");
         }
@@ -761,6 +777,14 @@ mod tests {
             rendered.contains("transfer: 2.00 KiB received, 1.50 MiB sent (10 rx, 20 tx packets)")
         );
         assert!(rendered.contains("persistent keepalive: every 25 seconds"));
+
+        let mut named = sample_status("vpn0");
+        named.peers[0].name = Some("laptop".into());
+        let rendered_named = format_status(&named);
+        assert!(
+            rendered_named.contains(&format!("peer: laptop ({})", named.peers[0].public_key)),
+            "{rendered_named}"
+        );
     }
 
     #[test]
