@@ -91,6 +91,11 @@ fn split(state: &mut HandshakeState, role: Role) -> Result<Keys, HandshakeError>
 }
 
 fn builder(local: &PrivateKey) -> Result<Builder<'_>, snow::Error> {
+    // snow 0.10.3 has no zeroize or Drop impls, so its handshake-time state
+    // (this static private key copy, chaining key, and ephemerals) stays in
+    // freed memory until overwritten. Long-lived transport keys are extracted
+    // in `split` above into `Zeroizing` and held by aws-lc-rs, which cleanses
+    // them on free.
     Builder::new(PARAMS.clone())
         .prologue(PROLOGUE)?
         .local_private_key(local.as_bytes())
