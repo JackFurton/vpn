@@ -89,6 +89,9 @@ enum Command {
         /// Print JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
+        /// Refresh continuously every SECS seconds (default 1) with live RX/TX rates.
+        #[arg(long, num_args = 0..=1, default_missing_value = "1", value_name = "SECS")]
+        watch: Option<u64>,
     },
     /// Validate a config file and print a short summary
     Check {
@@ -322,10 +325,20 @@ async fn main() -> Result<()> {
             interface,
             control,
             json,
+            watch,
         } => {
-            if let Some(path) =
-                control.or_else(|| interface.as_deref().map(vpnd::control::default_path))
-            {
+            let target = control.or_else(|| interface.as_deref().map(vpnd::control::default_path));
+            if let Some(secs) = watch {
+                if secs == 0 {
+                    anyhow::bail!("--watch interval must be at least 1 second");
+                }
+                watch_status(
+                    target.as_deref(),
+                    json,
+                    std::time::Duration::from_secs(secs),
+                )
+                .await?;
+            } else if let Some(path) = target {
                 let status = vpnd::control::show(&path).await?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&status)?);
@@ -395,6 +408,58 @@ fn reload_target(
     match control.or_else(|| interface.map(vpnd::control::default_path)) {
         Some(path) => Ok(Some(path)),
         None => anyhow::bail!("--reload requires --interface or --control"),
+    }
+}
+
+async fn watch_status(
+    target: Option<&std::path::Path>,
+    json: bool,
+    interval: std::time::Duration,
+) -> Result<()> {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::time::Instant;
+
+    let mut prev: HashMap<String, (vpnd::control::Status, Instant)> = HashMap::new();
+    let is_tty = std::io::stdout().is_terminal();
+    loop {
+        let now = Instant::now();
+        let statuses = match target {
+            Some(path) => vec![vpnd::control::show(path).await?],
+            None => vpnd::control::show_all(&vpnd::control::default_dir()).await?,
+        };
+        if json {
+            if target.is_some() {
+                println!("{}", serde_json::to_string(&statuses[0])?);
+            } else {
+                println!("{}", serde_json::to_string(&statuses)?);
+            }
+        } else {
+            if is_tty {
+                print!("\x1b[2J\x1b[H");
+            }
+            for (i, status) in statuses.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                let rates = prev
+                    .get(&status.interface)
+                    .map(|(old, at)| vpnd::control::compute_rates(old, status, now - *at));
+                print!(
+                    "{}",
+                    vpnd::control::format_status_with_rates(status, rates.as_ref())
+                );
+            }
+            let _ = std::io::stdout().flush();
+        }
+        prev = statuses
+            .into_iter()
+            .map(|s| (s.interface.clone(), (s, now)))
+            .collect();
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+        }
     }
 }
 
