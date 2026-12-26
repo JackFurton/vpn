@@ -3,6 +3,7 @@ pub mod control;
 pub mod daemon;
 pub mod dns;
 pub mod event_loop;
+pub mod manage;
 pub mod metrics;
 pub mod privdrop;
 pub mod resolve;

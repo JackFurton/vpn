@@ -211,3 +211,162 @@ async fn reload_dry_run_reports_diff_and_refuses_mismatch() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn init_peer_add_and_peer_rm_end_to_end() {
+    let dir = temp_dir("manage");
+    let server = dir.join("server.toml");
+    let laptop = dir.join("laptop.toml");
+    let phone = dir.join("phone.toml");
+
+    // 1. vpnd init writes valid 0600 server config and refuses overwrite without --force.
+    let out = vpnd()
+        .args([
+            "init",
+            "-o",
+            server.to_str().unwrap(),
+            "--address",
+            "10.8.0.1/24",
+            "--listen-port",
+            "51820",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&server).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let dup = vpnd()
+        .args([
+            "init",
+            "-o",
+            server.to_str().unwrap(),
+            "--address",
+            "10.8.0.1/24",
+        ])
+        .output()
+        .unwrap();
+    assert!(!dup.status.success());
+
+    // 2. peer add auto-allocates 10.8.0.2/32 and writes 0600 client config.
+    let out = vpnd()
+        .args([
+            "peer",
+            "add",
+            "-c",
+            server.to_str().unwrap(),
+            "--name",
+            "laptop",
+            "--endpoint",
+            "vpn.example.com:51820",
+            "--full-tunnel",
+            "--dns",
+            "10.8.0.1",
+            "--out",
+            laptop.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("allowed ips: 10.8.0.2/32"), "{stdout}");
+    assert_eq!(
+        fs::metadata(&laptop).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let laptop_cfg = Config::load(&laptop).unwrap();
+    assert_eq!(
+        laptop_cfg.interface.addresses,
+        vec!["10.8.0.2/24".parse().unwrap()]
+    );
+    assert_eq!(
+        laptop_cfg.interface.dns,
+        vec!["10.8.0.1".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        laptop_cfg.peers[0].allowed_ips,
+        vec!["0.0.0.0/0".parse().unwrap()]
+    );
+
+    // 3. Second peer gets 10.8.0.3/32; duplicate name is rejected.
+    let bad = vpnd()
+        .args([
+            "peer",
+            "add",
+            "-c",
+            server.to_str().unwrap(),
+            "--name",
+            "laptop",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let out = vpnd()
+        .args([
+            "peer",
+            "add",
+            "-c",
+            server.to_str().unwrap(),
+            "--name",
+            "phone",
+            "--endpoint",
+            "vpn.example.com:51820",
+            "--out",
+            phone.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("10.8.0.3/32"));
+
+    // 4. vpnd check surfaces both peer names.
+    let check = vpnd().args(["check", "-c"]).arg(&server).output().unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&check.stdout).contains("peers: 2 (laptop, phone)"),
+        "{}",
+        String::from_utf8_lossy(&check.stdout)
+    );
+
+    // 5. peer rm removes laptop by name and leaves phone intact.
+    let rm = vpnd()
+        .args(["peer", "rm", "-c", server.to_str().unwrap(), "laptop"])
+        .output()
+        .unwrap();
+    assert!(
+        rm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rm.stderr)
+    );
+    let remaining = Config::load(&server).unwrap();
+    assert_eq!(remaining.peers.len(), 1);
+    assert_eq!(remaining.peers[0].name.as_deref(), Some("phone"));
+
+    // Removing unknown peer fails cleanly.
+    let rm_missing = vpnd()
+        .args(["peer", "rm", "-c", server.to_str().unwrap(), "laptop"])
+        .output()
+        .unwrap();
+    assert!(!rm_missing.status.success());
+
+    fs::remove_dir_all(dir).unwrap();
+}
