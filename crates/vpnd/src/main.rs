@@ -2,12 +2,13 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ipnet::IpNet;
 use std::io::IsTerminal;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use vpn_proto::ip::IpHeader;
 
-use vpn_proto::keys::{KeyPair, PrivateKey};
-use vpnd::config::{Config, DEFAULT_MTU};
+use vpn_proto::keys::{KeyPair, PrivateKey, PublicKey};
+use vpnd::config::{Config, DEFAULT_MTU, Endpoint};
 use vpnd::daemon;
 use vpnd::tun::Tun;
 
@@ -33,6 +34,33 @@ enum Command {
     Keygen,
     /// Read a private key on stdin and print its public key
     Pubkey,
+    /// Generate a new server config with mode 0600
+    Init {
+        /// Output config file path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Interface address with prefix, e.g. 10.8.0.1/24. Repeatable.
+        #[arg(long = "address", required = true)]
+        addresses: Vec<IpNet>,
+        #[arg(long)]
+        listen_port: Option<u16>,
+        #[arg(long)]
+        mtu: Option<u16>,
+        /// DNS server to configure on the interface. Repeatable.
+        #[arg(long = "dns")]
+        dns: Vec<IpAddr>,
+        /// Address to serve Prometheus metrics on, e.g. 127.0.0.1:9100.
+        #[arg(long)]
+        metrics: Option<SocketAddr>,
+        /// Overwrite output file if it already exists.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Add or remove peers in a config file
+    Peer {
+        #[command(subcommand)]
+        action: PeerCommand,
+    },
     /// Bring the tunnel up and run until SIGINT or SIGTERM
     Up {
         #[arg(short, long)]
@@ -95,6 +123,67 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum PeerCommand {
+    /// Add a peer to a server config (and optionally write a client config)
+    Add {
+        #[arg(short, long)]
+        config: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        /// Existing peer public key (if omitted, generates a new keypair).
+        #[arg(long)]
+        public_key: Option<PublicKey>,
+        /// Server endpoint (ip:port or host:port) to write into client config.
+        #[arg(long)]
+        endpoint: Option<Endpoint>,
+        /// Allowed IP/CIDR for this peer on the server. Repeatable.
+        /// Defaults to the next free host address in the server's subnet.
+        #[arg(long = "allowed-ip")]
+        allowed_ips: Vec<IpNet>,
+        /// DNS server to write into client config. Repeatable.
+        #[arg(long = "dns")]
+        dns: Vec<IpAddr>,
+        /// Persistent keepalive seconds for client config (defaults to 25).
+        #[arg(long)]
+        keepalive: Option<u16>,
+        /// Route all traffic (0.0.0.0/0, plus ::/0 if server has IPv6) in client config.
+        #[arg(long)]
+        full_tunnel: bool,
+        /// Write a ready-to-use 0600 client config to this path.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Overwrite --out if it already exists.
+        #[arg(long)]
+        force: bool,
+        /// Reload the running tunnel after updating the server config.
+        #[arg(long)]
+        reload: bool,
+        /// Running tunnel interface for --reload.
+        #[arg(short, long)]
+        interface: Option<String>,
+        /// Running tunnel control socket for --reload.
+        #[arg(long)]
+        control: Option<PathBuf>,
+    },
+    /// Remove a peer from a server config by name or public key
+    Rm {
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Peer name or base64 public key.
+        target: String,
+        /// Reload the running tunnel after updating the server config.
+        #[arg(long)]
+        reload: bool,
+        /// Running tunnel interface for --reload.
+        #[arg(short, long)]
+        interface: Option<String>,
+        /// Running tunnel control socket for --reload.
+        #[arg(long)]
+        control: Option<PathBuf>,
+    },
+}
+
 // One thread: the event loop is the only busy task. On a multi-thread
 // runtime a worker polls kqueue and wakes the loop's thread through a condvar
 // for every batch, which cost macOS about a fifth of vpnd's CPU per packet.
@@ -123,6 +212,96 @@ async fn main() -> Result<()> {
             let private: PrivateKey = line.parse().context("parsing private key")?;
             println!("{}", private.public_key().to_base64());
         }
+        Command::Init {
+            output,
+            addresses,
+            listen_port,
+            mtu,
+            dns,
+            metrics,
+            force,
+        } => {
+            let res = vpnd::manage::init(vpnd::manage::InitOptions {
+                output: output.clone(),
+                addresses,
+                listen_port,
+                mtu,
+                dns,
+                metrics,
+                force,
+            })?;
+            println!("wrote {}", output.display());
+            println!("public key: {}", res.public_key);
+        }
+        Command::Peer { action } => match action {
+            PeerCommand::Add {
+                config,
+                name,
+                public_key,
+                endpoint,
+                allowed_ips,
+                dns,
+                keepalive,
+                full_tunnel,
+                out,
+                force,
+                reload,
+                interface,
+                control,
+            } => {
+                let control_path = reload_target(reload, interface.as_deref(), control)?;
+                let res = vpnd::manage::peer_add(vpnd::manage::PeerAddOptions {
+                    server_config: config,
+                    name,
+                    public_key,
+                    endpoint,
+                    allowed_ips,
+                    dns,
+                    keepalive,
+                    full_tunnel,
+                    out,
+                    force,
+                })?;
+                match res.name {
+                    Some(name) => println!("added peer {name} ({})", res.public_key),
+                    None => println!("added peer {}", res.public_key),
+                }
+                let ips = res
+                    .allowed_ips
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("allowed ips: {ips}");
+                if let Some(client_path) = res.client_config {
+                    println!("wrote client config {}", client_path.display());
+                }
+                if let Some(path) = control_path {
+                    for note in vpnd::control::reload(&path, &res.updated_server_text).await? {
+                        println!("{note}");
+                    }
+                }
+            }
+            PeerCommand::Rm {
+                config,
+                target,
+                reload,
+                interface,
+                control,
+            } => {
+                let control_path = reload_target(reload, interface.as_deref(), control)?;
+                let res = vpnd::manage::peer_rm(&config, &target)?;
+                match res.name {
+                    Some(name) => println!("removed peer {name} ({})", res.public_key),
+                    None => println!("removed peer {}", res.public_key),
+                }
+                if let Some(path) = control_path {
+                    for note in vpnd::control::reload(&path, &res.updated_server_text).await? {
+                        println!("{note}");
+                    }
+                }
+            }
+        },
         Command::Up {
             config,
             interface,
@@ -203,6 +382,20 @@ async fn main() -> Result<()> {
         } => tun_dump(&addresses, name.as_deref(), mtu).await?,
     }
     Ok(())
+}
+
+fn reload_target(
+    reload: bool,
+    interface: Option<&str>,
+    control: Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    if !reload {
+        return Ok(None);
+    }
+    match control.or_else(|| interface.map(vpnd::control::default_path)) {
+        Some(path) => Ok(Some(path)),
+        None => anyhow::bail!("--reload requires --interface or --control"),
+    }
 }
 
 async fn tun_dump(addresses: &[IpNet], name: Option<&str>, mtu: u16) -> Result<()> {
