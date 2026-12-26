@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
 use ipnet::IpNet;
 use std::io::IsTerminal;
 use std::net::{IpAddr, SocketAddr};
@@ -112,6 +113,11 @@ enum Command {
         /// Report what would change without applying it.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Print shell completion scripts for bash, zsh, or fish
+    Completions {
+        #[arg(value_enum)]
+        shell: Shell,
     },
     /// Create a TUN device and log every packet the kernel routes into it
     #[command(hide = true)]
@@ -387,6 +393,9 @@ async fn main() -> Result<()> {
             for note in notes {
                 println!("{note}");
             }
+        }
+        Command::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "vpnd", &mut std::io::stdout());
         }
         Command::TunDump {
             addresses,

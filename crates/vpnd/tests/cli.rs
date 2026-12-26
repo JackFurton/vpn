@@ -370,3 +370,17 @@ fn init_peer_add_and_peer_rm_end_to_end() {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn generates_shell_completions() {
+    for shell in ["bash", "zsh", "fish"] {
+        let out = vpnd().args(["completions", shell]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("vpnd"), "{shell}: empty completions");
+    }
+}
