@@ -393,8 +393,52 @@ pub async fn show_all(dir: &Path) -> Result<Vec<Status>> {
     Ok(out)
 }
 
+/// Per-peer throughput in bytes per second between two `Status` snapshots.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeerRate {
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+}
+
+/// Computes per-peer RX/TX rates from two snapshots of the same tunnel.
+/// Peers absent from `prev` are omitted; counter resets saturate at 0.
+pub fn compute_rates(
+    prev: &Status,
+    curr: &Status,
+    elapsed: Duration,
+) -> BTreeMap<String, PeerRate> {
+    let secs = elapsed.as_secs_f64();
+    if secs <= 0.0 {
+        return BTreeMap::new();
+    }
+    let mut rates = BTreeMap::new();
+    for p in &curr.peers {
+        let Some(old) = prev.peers.iter().find(|q| q.public_key == p.public_key) else {
+            continue;
+        };
+        let rx_delta = p.rx_bytes.saturating_sub(old.rx_bytes) as f64;
+        let tx_delta = p.tx_bytes.saturating_sub(old.tx_bytes) as f64;
+        rates.insert(
+            p.public_key.clone(),
+            PeerRate {
+                rx_bps: rx_delta / secs,
+                tx_bps: tx_delta / secs,
+            },
+        );
+    }
+    rates
+}
+
 /// Renders one tunnel's status in a `wg show`-like text format.
 pub fn format_status(status: &Status) -> String {
+    format_status_with_rates(status, None)
+}
+
+/// Like `format_status`, appending live throughput rates when provided.
+pub fn format_status_with_rates(
+    status: &Status,
+    rates: Option<&BTreeMap<String, PeerRate>>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "interface: {}", status.interface);
     let _ = writeln!(out, "  public key: {}", status.public_key);
@@ -461,9 +505,19 @@ pub fn format_status(status: &Status) -> String {
         if let Some(secs) = peer.last_handshake_secs {
             let _ = writeln!(out, "  latest handshake: {}", format_ago(secs));
         }
+        let rate_suffix = rates
+            .and_then(|m| m.get(&peer.public_key))
+            .map(|r| {
+                format!(
+                    " [{}/s rx, {}/s tx]",
+                    format_bytes(r.rx_bps.round() as u64),
+                    format_bytes(r.tx_bps.round() as u64)
+                )
+            })
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "  transfer: {} received, {} sent ({} rx, {} tx packets)",
+            "  transfer: {} received, {} sent ({} rx, {} tx packets){rate_suffix}",
             format_bytes(peer.rx_bytes),
             format_bytes(peer.tx_bytes),
             peer.rx_packets,
@@ -809,5 +863,29 @@ mod tests {
         assert_eq!(changes.added, 1);
         assert_eq!(changes.removed, 1);
         assert_eq!(changes.kept, 1);
+    }
+
+    #[test]
+    fn computes_and_formats_rates_without_underflow() {
+        let prev = sample_status("vpn0");
+        let mut curr = prev.clone();
+        curr.peers[0].rx_bytes += 4096;
+        curr.peers[0].tx_bytes += 2048;
+        let rates = compute_rates(&prev, &curr, Duration::from_secs(2));
+        let rendered = format_status_with_rates(&curr, Some(&rates));
+        assert!(
+            rendered.contains("[2.00 KiB/s rx, 1.00 KiB/s tx]"),
+            "{rendered}"
+        );
+
+        // Counter reset (daemon restart) must saturate to 0 rather than underflow.
+        let mut reset = curr.clone();
+        reset.peers[0].rx_bytes = 10;
+        reset.peers[0].tx_bytes = 0;
+        let rates = compute_rates(&curr, &reset, Duration::from_secs(1));
+        let rendered = format_status_with_rates(&reset, Some(&rates));
+        assert!(rendered.contains("[0 B/s rx, 0 B/s tx]"), "{rendered}");
+
+        assert!(compute_rates(&prev, &curr, Duration::ZERO).is_empty());
     }
 }
