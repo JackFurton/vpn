@@ -14,7 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use qrcode::QrCode;
+use qrcode::render::unicode;
 use serde::Deserialize;
 use vpn_proto::keys::{KeyPair, PresharedKey, PublicKey};
 use zeroize::Zeroizing;
@@ -504,6 +508,60 @@ fn set_peer_psk(text: &str, public_key: &str, new_psk: &str) -> Result<String> {
     Ok(out)
 }
 
+const INVITE_PREFIX: &str = "vpnd1:";
+
+/// Encodes a validated config file into a single-line `vpnd1:...` invite.
+pub fn export_invite(config_path: &Path) -> Result<Zeroizing<String>> {
+    let raw = read_secret_file(config_path)?;
+    Config::parse(&raw).with_context(|| format!("in {}", config_path.display()))?;
+    Ok(encode_invite(&raw))
+}
+
+pub fn encode_invite(config_toml: &str) -> Zeroizing<String> {
+    let mut encoded = Zeroizing::new(String::from(INVITE_PREFIX));
+    encoded.push_str(&URL_SAFE_NO_PAD.encode(config_toml.as_bytes()));
+    encoded
+}
+
+pub fn decode_invite(invite: &str) -> Result<Zeroizing<String>> {
+    let trimmed = invite.trim();
+    let payload = trimmed
+        .strip_prefix(INVITE_PREFIX)
+        .with_context(|| format!("expected invite starting with {INVITE_PREFIX:?}"))?;
+    let bytes = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(payload)
+            .context("decoding base64url invite")?,
+    );
+    let text = String::from_utf8(bytes.to_vec()).context("invite is not valid UTF-8")?;
+    let text = Zeroizing::new(text);
+    Config::parse(&text).context("validating invited config")?;
+    Ok(text)
+}
+
+/// Decodes a `vpnd1:...` invite and writes a validated `0600` config file.
+pub fn import_invite(invite: &str, output: &Path, force: bool) -> Result<Config> {
+    let text = decode_invite(invite)?;
+    let cfg = Config::parse(&text)?;
+    write_secret_file(output, &text, force)?;
+    Ok(cfg)
+}
+
+/// Renders a validated config (or its compact `vpnd1:` invite) as a terminal QR code.
+pub fn render_qr(config_path: &Path, raw_toml: bool) -> Result<String> {
+    let raw = read_secret_file(config_path)?;
+    Config::parse(&raw).with_context(|| format!("in {}", config_path.display()))?;
+    let payload = if raw_toml { raw } else { encode_invite(&raw) };
+    let code =
+        QrCode::new(payload.as_bytes()).map_err(|e| anyhow::anyhow!("encoding QR code: {e}"))?;
+    Ok(code
+        .render::<unicode::Dense1x2>()
+        .dark_color(unicode::Dense1x2::Light)
+        .light_color(unicode::Dense1x2::Dark)
+        .quiet_zone(true)
+        .build())
+}
+
 fn read_secret_file(path: &Path) -> Result<Zeroizing<String>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     Ok(Zeroizing::new(text))
@@ -603,5 +661,31 @@ mod tests {
         let parsed = Config::parse(&out).unwrap();
         assert_eq!(parsed.peers.len(), 1);
         assert_eq!(parsed.peers[0].name.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn invite_round_trips_and_qr_renders() {
+        let kp = KeyPair::generate().unwrap();
+        let peer_pub = KeyPair::generate().unwrap().public;
+        let toml = format!(
+            "[interface]\nprivate_key = \"{}\"\naddresses = [\"10.8.0.2/24\"]\n\n[[peer]]\npublic_key = \"{}\"\nendpoint = \"vpn.example.com:51820\"\nallowed_ips = [\"0.0.0.0/0\"]\n",
+            kp.private.to_base64(),
+            peer_pub.to_base64()
+        );
+        let invite = encode_invite(&toml);
+        assert!(invite.starts_with(INVITE_PREFIX));
+        assert!(!invite.contains('\n'));
+        let decoded = decode_invite(&invite).unwrap();
+        assert_eq!(&*decoded, &toml);
+        assert!(decode_invite("bad:abc").is_err());
+
+        let dir = std::env::temp_dir().join(format!("vpnd-qr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("client.toml");
+        write_secret_file(&path, &toml, true).unwrap();
+        let qr = render_qr(&path, false).unwrap();
+        assert!(qr.contains('▀') || qr.contains('▄') || qr.contains('█'));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

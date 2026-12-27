@@ -457,5 +457,55 @@ fn pskgen_and_peer_add_with_psk() {
     let rotated_psk = srv2.peers[0].preshared_key.clone().unwrap();
     assert_ne!(rotated_psk, initial_psk);
     assert_eq!(Some(rotated_psk), cli2.peers[0].preshared_key);
+
+    // Export invite, import via stdin into a 0600 file, and render QR code.
+    let exp = vpnd()
+        .args(["peer", "export", "-c", client.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        exp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let invite = String::from_utf8(exp.stdout).unwrap();
+    assert!(invite.starts_with("vpnd1:"), "{invite}");
+
+    let imported = dir.join("imported.toml");
+    let mut child = vpnd()
+        .args(["peer", "import", "-", "-o", imported.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), invite.as_bytes()).unwrap();
+    let imp = child.wait_with_output().unwrap();
+    assert!(
+        imp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&imported).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        Config::load(&imported).unwrap().peers[0].preshared_key,
+        cli2.peers[0].preshared_key
+    );
+
+    let qr = vpnd()
+        .args(["peer", "qr", "-c", imported.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        qr.status.success(),
+        "{}",
+        String::from_utf8_lossy(&qr.stderr)
+    );
+    let qr_text = String::from_utf8_lossy(&qr.stdout);
+    assert!(qr_text.contains('▀') || qr_text.contains('▄') || qr_text.contains('█'));
+
     fs::remove_dir_all(dir).unwrap();
 }
