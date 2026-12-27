@@ -392,7 +392,7 @@ async fn main() -> Result<()> {
             }
             PeerCommand::Export { config } => {
                 let invite = vpnd::manage::export_invite(&config)?;
-                println!("{}", &*invite);
+                println!("{}", *invite);
             }
             PeerCommand::Import {
                 invite,
