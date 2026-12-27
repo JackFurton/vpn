@@ -10,12 +10,17 @@ also run by `tests/netns.sh` in CI, using the same nftables file.
 cargo build --release -p vpnd
 sudo install target/release/vpnd /usr/local/bin/
 
-vpnd keygen              # once for the server, once per client
+vpnd init -o server.toml --address 10.8.0.1/24 --listen-port 51820
+vpnd peer add -c server.toml --name laptop --endpoint <SERVER_HOST>:51820 \
+  --full-tunnel --psk --out laptop.toml
+vpnd check -c server.toml
 ```
 
-Write `/etc/vpnd/server.toml`, starting from `examples/server.toml`, with one
-`[[peer]]` per client, and `chmod 600` it. Each client gets a `/32` from the
-tunnel subnet as its `allowed_ips`.
+`vpnd init` writes a `0600` config with a fresh keypair; `vpnd peer add` picks
+the next free address in the subnet, appends the peer atomically, and with
+`--psk` writes a shared 32-byte pre-shared key into both configs. You can also
+hand-edit `/etc/vpnd/server.toml` starting from `examples/server.toml` (with
+`vpnd keygen` / `vpnd pskgen`) and `chmod 600` it.
 
 Open UDP 51820 (or whichever `listen_port` you chose) in any cloud firewall
 or security group in front of the server.
@@ -47,9 +52,14 @@ docker run -d --cap-add NET_ADMIN --device /dev/net/tun -p 51820:51820/udp \
 
 ### Adding and removing clients
 
-Edit the config, then:
+Use `vpnd peer add` / `vpnd peer rm` with `--reload` (or edit the file and run
+`systemctl reload`):
 
 ```sh
+sudo vpnd peer add -c /etc/vpnd/vpn0.toml --name phone \
+  --endpoint <SERVER_HOST>:51820 --psk --out phone.toml --reload -i vpn0
+sudo vpnd peer rm -c /etc/vpnd/vpn0.toml phone --reload -i vpn0
+sudo vpnd reload --dry-run -c /etc/vpnd/vpn0.toml -i vpn0
 sudo systemctl reload vpnd@vpn0      # or: sudo vpnd reload -c /etc/vpnd/vpn0.toml -i vpn0
 docker exec <container> vpnd reload -c /etc/vpnd/vpnd.toml -i tun0
 ```
@@ -74,6 +84,7 @@ Prometheus endpoint enabled:
 
 ```sh
 sudo vpnd show                       # every running tunnel in /run/vpnd
+sudo vpnd show --watch               # live refresh with RX/TX throughput rates
 sudo vpnd show -i vpn0               # one tunnel
 sudo vpnd show -i vpn0 --json        # structured JSON for scripting
 ```

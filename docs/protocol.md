@@ -1,10 +1,11 @@
-# Wire protocol, version 1
+# Wire protocol, version 2
 
 Layer 3 tunnel over UDP. Peers authenticate each other with static Curve25519
-keys using the Noise `IK` handshake, then exchange encrypted IP packets. The
-design follows WireGuard closely (https://www.wireguard.com/papers/wireguard.pdf)
+keys (and an optional 32-byte pre-shared key for post-quantum hedging) using
+the Noise `IKpsk2` handshake, then exchange encrypted IP packets. The design
+follows WireGuard closely (https://www.wireguard.com/papers/wireguard.pdf)
 and the differences are listed at the end. It is not wire compatible with
-WireGuard.
+WireGuard or version 1 of this protocol.
 
 All integers are little-endian, except the TAI64N timestamp in the handshake.
 That one is big-endian by definition, so two timestamps compare correctly as
@@ -30,19 +31,25 @@ suite means a new protocol version.
 
 | Purpose | Choice |
 |---|---|
-| Handshake | `Noise_IK_25519_ChaChaPoly_BLAKE2s` via `snow` |
-| Prologue | ASCII `JackFurton/vpn v1` (17 bytes) |
+| Handshake | `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` via `snow` |
+| Prologue | ASCII `JackFurton/vpn v2` (17 bytes) |
+| Pre-shared key | Optional per-peer 32-byte symmetric key; all zeros when omitted |
 | Transport AEAD | ChaCha20-Poly1305, keys from the completed handshake |
 | AEAD nonce | 4 zero bytes followed by the 64-bit packet counter, LE |
 
-The prologue gets mixed into the handshake hash. So a peer running a different
-protocol version, or a different protocol entirely, fails the handshake
-instead of ending up with a half-working session.
+The prologue gets mixed into the handshake hash. So a peer running version 1,
+or a different protocol entirely, fails the handshake instead of ending up
+with a half-working session or downgrade path.
 
-`IK` means the initiator already knows the responder's static public key (I
+`IKpsk2` means the initiator already knows the responder's static public key (I
 for immediate: the initiator sends its own static key in the first message, K
-for known: it already knows the responder's). The initiator's static key is
-encrypted in transit, so an observer can't tell which client is connecting.
+for known: it already knows the responder's), and the optional pre-shared key
+is mixed in at the end of message 2 (`psk2`), once the responder knows which
+peer is connecting. The initiator's static key is encrypted in transit, so an
+observer can't tell which client is connecting.
+
+Wire message sizes are identical to version 1, so `tools/wireshark/vpnd.lua`
+continues to dissect version 2 captures unchanged.
 
 ## Message types
 
@@ -341,8 +348,6 @@ The rules:
 
 ## Differences from WireGuard
 
-- The Noise pattern is plain `IK`, not `IKpsk2`. An optional pre-shared key
-  (for post-quantum hedging) could come later as version 2.
 - The handshake goes through `snow` rather than hand-built HKDF chaining. The
   prologue is different, so the two protocols can't talk to each other.
 - Message types 1 to 4 and their layouts mirror WireGuard on purpose, but
