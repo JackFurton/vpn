@@ -29,6 +29,7 @@ fuzz_target!(|events: Vec<Event>| {
         endpoint: Some(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 51820))),
         allowed_ips: vec!["10.0.0.0/24".parse().unwrap(), "fd00::/64".parse().unwrap()],
         persistent_keepalive: Some(Duration::from_secs(25)),
+        expires_at: None,
     });
 
     let mut now = Instant::now();

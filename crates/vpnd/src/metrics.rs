@@ -233,6 +233,7 @@ mod tests {
             endpoint: None,
             allowed_ips: vec![],
             persistent_keepalive: None,
+            expires_at: None,
         });
         (d.stats(Instant::now()), peer)
     }

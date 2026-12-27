@@ -81,6 +81,10 @@ pub struct PeerStatus {
     pub allowed_ips: Vec<IpNet>,
     pub persistent_keepalive: Option<u16>,
     pub has_session: bool,
+    #[serde(default)]
+    pub expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
     pub last_handshake_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handshake_rtt_ms: Option<f64>,
@@ -95,6 +99,7 @@ struct PeerMeta {
     public_key: PublicKey,
     name: Option<String>,
     has_preshared_key: bool,
+    expires_at: Option<String>,
     allowed_ips: Vec<IpNet>,
     persistent_keepalive: Option<u16>,
 }
@@ -126,6 +131,7 @@ impl ConfigSnapshot {
                     public_key: p.public_key.clone(),
                     name: p.name.clone(),
                     has_preshared_key: p.preshared_key.is_some(),
+                    expires_at: p.expires_at.as_ref().map(ToString::to_string),
                     allowed_ips: p.allowed_ips.clone(),
                     persistent_keepalive: p.persistent_keepalive,
                 })
@@ -153,6 +159,8 @@ impl ConfigSnapshot {
                     allowed_ips: configured.map_or_else(Vec::new, |m| m.allowed_ips.clone()),
                     persistent_keepalive: configured.and_then(|m| m.persistent_keepalive),
                     has_session: p.has_session,
+                    expired: p.expired,
+                    expires_at: configured.and_then(|m| m.expires_at.clone()),
                     last_handshake_secs: p.since_handshake.map(|d| d.as_secs()),
                     handshake_rtt_ms: p.handshake_rtt.map(|d| d.as_secs_f64() * 1000.0),
                     rx_bytes: p.counters.rx_bytes,
@@ -508,6 +516,18 @@ pub fn format_status_with_rates(
                 .join(", ")
         };
         let _ = writeln!(out, "  allowed ips: {allowed}");
+        if peer.expired {
+            match &peer.expires_at {
+                Some(ts) => {
+                    let _ = writeln!(out, "  expires: {ts} (expired)");
+                }
+                None => {
+                    let _ = writeln!(out, "  status: expired");
+                }
+            }
+        } else if let Some(ts) = &peer.expires_at {
+            let _ = writeln!(out, "  expires: {ts}");
+        }
         let _ = writeln!(
             out,
             "  session: {}",
@@ -670,6 +690,7 @@ mod tests {
                 since_handshake: Some(Duration::from_secs(75)),
                 handshake_rtt: Some(Duration::from_micros(12_340)),
                 has_session: true,
+                expired: false,
             }],
             drops: vec![(DropReason::BadMac1, 3), (DropReason::Replay, 0)],
             cookie_replies_sent: 1,

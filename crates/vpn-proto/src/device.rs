@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ipnet::IpNet;
 use tracing::{debug, trace};
@@ -166,6 +166,7 @@ pub struct PeerStats {
     pub since_handshake: Option<Duration>,
     pub handshake_rtt: Option<Duration>,
     pub has_session: bool,
+    pub expired: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -373,6 +374,9 @@ pub struct PeerConfig {
     pub allowed_ips: Vec<IpNet>,
     /// Send a keepalive this often when idle, to hold NAT mappings open.
     pub persistent_keepalive: Option<Duration>,
+    /// Optional wall-clock expiry after which handshakes are refused and
+    /// live sessions are dropped.
+    pub expires_at: Option<SystemTime>,
 }
 
 /// What `Device::set_peers` did.
@@ -424,6 +428,7 @@ struct Peer {
     configured_endpoint: Option<SocketAddr>,
     allowed_ips: Vec<IpNet>,
     persistent_keepalive: Option<Duration>,
+    expires_at: Option<SystemTime>,
     /// Confirmed session we send on.
     current: Option<Slot>,
     /// The session `current` replaced. Receive-only, so packets the peer sent
@@ -464,6 +469,7 @@ impl Peer {
             configured_endpoint: c.endpoint,
             allowed_ips: c.allowed_ips,
             persistent_keepalive: c.persistent_keepalive,
+            expires_at: c.expires_at,
             current: None,
             previous: None,
             next: None,
@@ -474,6 +480,18 @@ impl Peer {
             awaiting_reply: None,
             owe_keepalive: None,
         }
+    }
+
+    fn is_expired(&self, wall_now: SystemTime) -> bool {
+        self.expires_at.is_some_and(|at| wall_now >= at)
+    }
+
+    fn clear_sessions(&mut self) {
+        self.current = None;
+        self.previous = None;
+        self.next = None;
+        self.attempt = None;
+        self.queue.clear();
     }
 
     fn slot(&mut self, which: Which) -> &mut Option<Slot> {
@@ -634,6 +652,10 @@ impl Device {
             }
             peer.persistent_keepalive = c.persistent_keepalive;
             peer.allowed_ips = c.allowed_ips;
+            peer.expires_at = c.expires_at;
+            if peer.is_expired(SystemTime::now()) {
+                peer.clear_sessions();
+            }
             changes.kept += 1;
             self.peers.push(peer);
         }
@@ -702,6 +724,7 @@ impl Device {
     }
 
     pub fn stats(&self, now: Instant) -> Stats {
+        let wall_now = SystemTime::now();
         Stats {
             peers: self
                 .peers
@@ -713,6 +736,7 @@ impl Device {
                     since_handshake: p.last_handshake.map(|t| now.saturating_duration_since(t)),
                     handshake_rtt: p.handshake_rtt,
                     has_session: p.current.as_ref().is_some_and(|s| !s.expired(now)),
+                    expired: p.is_expired(wall_now),
                 })
                 .collect(),
             drops: DropReason::ALL
@@ -882,10 +906,39 @@ impl Device {
     }
 
     /// Drives every timer. Call a few times a second.
+    /// Drops sessions, pending attempts, and queued packets for any peer whose
+    /// `expires_at` has passed.
+    pub fn expire_peers(&mut self, wall_now: SystemTime) {
+        let mut dropped = false;
+        for peer in &mut self.peers {
+            if peer.is_expired(wall_now)
+                && (peer.current.is_some()
+                    || peer.previous.is_some()
+                    || peer.next.is_some()
+                    || peer.attempt.is_some()
+                    || !peer.queue.is_empty())
+            {
+                debug!(peer = ?peer.public_key, "peer expired, dropping sessions");
+                peer.clear_sessions();
+                dropped = true;
+            }
+        }
+        if dropped {
+            let peers = &self.peers;
+            self.by_index
+                .retain(|&index, &mut i| peers[i].owns_index(index));
+        }
+    }
+
     pub fn tick(&mut self, now: Instant, out: &mut Outbox) {
+        let wall_now = SystemTime::now();
+        self.expire_peers(wall_now);
         self.source_limit.forget_idle(now);
         for i in 0..self.peers.len() {
             let peer = &mut self.peers[i];
+            if peer.is_expired(wall_now) {
+                continue;
+            }
             for which in [Which::Current, Which::Previous, Which::Next] {
                 let slot = peer.slot(which);
                 if slot.as_ref().is_some_and(|s| s.expired(now)) {
@@ -954,6 +1007,10 @@ impl Device {
     fn send_or_queue(&mut self, i: usize, packet: &[u8], now: Instant, out: &mut Outbox) {
         let mtu = self.mtu;
         let peer = &mut self.peers[i];
+        if peer.is_expired(SystemTime::now()) {
+            debug!(peer = ?peer.public_key, "peer expired, dropping outbound packet");
+            return;
+        }
         let usable = peer.current.as_mut().filter(|s| !s.expired(now));
         if let (Some(slot), Some(ep)) = (usable, peer.endpoint) {
             let max = Session::encrypted_len(packet.len(), mtu);
@@ -1144,6 +1201,11 @@ impl Device {
         };
         let index = self.fresh_index();
         let peer = &mut self.peers[i];
+        if peer.is_expired(SystemTime::now()) {
+            debug!(%from, peer = ?peer.public_key, "ignoring initiation from expired peer");
+            self.drops.add(DropReason::UnknownPeer, 1);
+            return;
+        }
         let timestamp = received.timestamp();
         match respond(
             received,
@@ -1430,6 +1492,7 @@ mod tests {
                 endpoint: Some(B),
                 allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
                 persistent_keepalive,
+                expires_at: None,
             });
             let b = Self::fresh_b(kb.private.clone(), ka.public.clone());
             Self {
@@ -1451,6 +1514,7 @@ mod tests {
                 endpoint: None,
                 allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
                 persistent_keepalive: None,
+                expires_at: None,
             });
             b
         }
@@ -1678,6 +1742,7 @@ mod tests {
             endpoint: Some(B),
             allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
             persistent_keepalive: None,
+            expires_at: None,
         });
         let mut out = Outbox::new();
         c.handle_tun(&to_b(1), net.now, &mut out);
@@ -2130,6 +2195,7 @@ mod tests {
             endpoint: Some(B),
             allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
             persistent_keepalive: None,
+            expires_at: None,
         }
     }
 
@@ -2140,6 +2206,7 @@ mod tests {
             endpoint: Some("192.0.2.3:3000".parse().unwrap()),
             allowed_ips: vec!["10.0.0.3/32".parse().unwrap()],
             persistent_keepalive: None,
+            expires_at: None,
         }
     }
 
@@ -2276,6 +2343,7 @@ mod tests {
             endpoint: None,
             allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
             persistent_keepalive: None,
+            expires_at: None,
         };
         net.b.set_peers(vec![a_at_b]);
         net.now += REKEY_TIMEOUT;
@@ -2297,5 +2365,35 @@ mod tests {
         net.pump(A, out);
         let stats = net.a.stats(net.now);
         assert_eq!(stats.peers[0].handshake_rtt, Some(rtt));
+    }
+
+    #[test]
+    fn expired_peer_drops_session_and_refuses_handshake() {
+        let mut net = Net::new();
+        net.send_a(&to_b(1));
+        assert!(net.a.peers[0].current.is_some());
+
+        let mut expiring = b_at_a(&net);
+        expiring.expires_at = Some(SystemTime::now() - Duration::from_secs(10));
+        net.a.set_peers(vec![expiring]);
+        assert!(net.a.peers[0].current.is_none());
+        assert!(net.a.stats(net.now).peers[0].expired);
+
+        let (to_b_pkts, _) = net.send_a(&to_b(2));
+        assert!(to_b_pkts.is_empty(), "expired peer must not initiate");
+
+        // Responder side also ignores initiations from an expired peer.
+        let mut net2 = Net::new();
+        let expired_a = PeerConfig {
+            public_key: net2.b.peers[0].public_key.clone(),
+            preshared_key: None,
+            endpoint: None,
+            allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
+            persistent_keepalive: None,
+            expires_at: Some(SystemTime::now() - Duration::from_secs(1)),
+        };
+        net2.b.set_peers(vec![expired_a]);
+        let (_, delivered) = net2.send_a(&to_b(1));
+        assert!(delivered.is_empty(), "expired peer must not connect");
     }
 }

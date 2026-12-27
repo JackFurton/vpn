@@ -386,6 +386,7 @@ mod tests {
             endpoint: Some(SocketAddr::from(([127, 0, 0, 1], b_port))),
             allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
             persistent_keepalive: None,
+            expires_at: None,
         });
         let mut b = Device::new(kb.private, 1420);
         b.add_peer(PeerConfig {
@@ -394,6 +395,7 @@ mod tests {
             endpoint: None,
             allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
             persistent_keepalive: None,
+            expires_at: None,
         });
 
         (spawn(a, udp_a, threads), spawn(b, udp_b, threads))
@@ -510,6 +512,7 @@ mod tests {
             endpoint: None,
             allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
             persistent_keepalive: Some(Duration::from_secs(1)),
+            expires_at: None,
         });
         let mut b_dev = Device::new(kb.private, 1420);
         b_dev.add_peer(PeerConfig {
@@ -518,6 +521,7 @@ mod tests {
             endpoint: None,
             allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
             persistent_keepalive: None,
+            expires_at: None,
         });
 
         let mut hostnames = std::collections::HashMap::new();
