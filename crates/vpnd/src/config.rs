@@ -122,6 +122,8 @@ pub struct Interface {
     pub metrics: Option<SocketAddr>,
     /// DNS servers to use while the tunnel is up. Empty leaves DNS alone.
     pub dns: Vec<IpAddr>,
+    /// Domains to route through `dns`. Empty routes all domains (`~.`).
+    pub dns_domains: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +187,10 @@ pub enum ConfigError {
         endpoint: String,
         reason: String,
     },
+    #[error("dns_domains requires at least one dns server")]
+    DnsDomainsWithoutDns,
+    #[error("invalid dns_domains entry {0:?}")]
+    InvalidDnsDomain(String),
 }
 
 #[derive(Deserialize)]
@@ -205,6 +211,8 @@ struct RawInterface {
     metrics: Option<SocketAddr>,
     #[serde(default)]
     dns: Vec<IpAddr>,
+    #[serde(default)]
+    dns_domains: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -291,6 +299,17 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
     let mtu = i.mtu.unwrap_or(DEFAULT_MTU);
     if !(MIN_MTU..=MAX_MTU).contains(&mtu) {
         return Err(ConfigError::Mtu(mtu));
+    }
+    if !i.dns_domains.is_empty() && i.dns.is_empty() {
+        return Err(ConfigError::DnsDomainsWithoutDns);
+    }
+    let mut dns_domains = Vec::with_capacity(i.dns_domains.len());
+    for raw in i.dns_domains {
+        let cleaned = raw.trim().trim_start_matches("~.").trim_end_matches('.');
+        if !valid_dns_domain(cleaned) {
+            return Err(ConfigError::InvalidDnsDomain(raw));
+        }
+        dns_domains.push(cleaned.to_owned());
     }
 
     let own_public = private_key.public_key();
@@ -379,9 +398,24 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
             mtu,
             metrics: i.metrics,
             dns: i.dns,
+            dns_domains,
         },
         peers,
     })
+}
+
+fn valid_dns_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 253
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 fn valid_peer_name(name: &str) -> bool {
@@ -465,6 +499,22 @@ mod tests {
         let c = Config::parse(&config("dns = [\"10.8.0.1\", \"fd08::1\"]\n")).unwrap();
         assert_eq!(c.interface.dns.len(), 2);
         assert!(Config::parse(&config("dns = [\"not-an-ip\"]\n")).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_dns_domains() {
+        let c = Config::parse(&config(
+            "dns = [\"10.8.0.1\"]\ndns_domains = [\"home.arpa\", \"~.lan.\"]\n",
+        ))
+        .unwrap();
+        assert_eq!(c.interface.dns_domains, vec!["home.arpa", "lan"]);
+        assert!(err(&config("dns_domains = [\"home.arpa\"]\n")).contains("requires"));
+        assert!(
+            err(&config(
+                "dns = [\"10.8.0.1\"]\ndns_domains = [\"bad domain\"]\n"
+            ))
+            .contains("invalid dns_domains")
+        );
     }
 
     #[test]

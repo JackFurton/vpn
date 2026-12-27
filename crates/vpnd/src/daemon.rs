@@ -82,7 +82,7 @@ pub async fn up(
     };
     // Everything privileged is open; nothing after this needs privilege.
     // Tearing the interface down on exit only needs the fd closed.
-    let dns = crate::dns::apply(&iface.dns, tun.name())?;
+    let dns = crate::dns::apply(&iface.dns, &iface.dns_domains, tun.name())?;
     crate::privdrop::drop_privileges(user)?;
 
     let (commands, command_rx) = mpsc::channel(1);

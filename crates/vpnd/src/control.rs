@@ -611,6 +611,7 @@ pub fn check(running: &Config, installed: &Plan, new: &Config) -> Result<Vec<Str
     changed("mtu", old.mtu != i.mtu);
     changed("metrics", old.metrics != i.metrics);
     changed("dns", old.dns != i.dns);
+    changed("dns_domains", old.dns_domains != i.dns_domains);
 
     let plan = crate::routes::plan(new);
     if (plan.default_v4, plan.default_v6) != (installed.default_v4, installed.default_v6) {

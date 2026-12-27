@@ -1,10 +1,10 @@
 //! Points the system resolver at the tunnel's DNS servers while it's up.
 //!
 //! Linux: systemd-resolved, as per-link DNS on the tunnel interface with the
-//! routing domain "~.", so every lookup goes there. resolved drops per-link
-//! settings when the interface disappears, so there's nothing to undo after
-//! vpnd has given up its privileges. Setting them needs CAP_NET_ADMIN, which
-//! is why this runs before the drop.
+//! routing domain "~." (or specific "~domain" entries when `dns_domains` is
+//! set). resolved drops per-link settings when the interface disappears, so
+//! there's nothing to undo after vpnd has given up its privileges. Setting
+//! them needs CAP_NET_ADMIN, which is why this runs before the drop.
 //!
 //! macOS: a resolver entry in the dynamic store via scutil, removed on exit.
 //!
@@ -21,14 +21,45 @@ pub struct Applied {
     key: Option<String>,
 }
 
-pub fn apply(servers: &[IpAddr], ifname: &str) -> Result<Applied> {
+pub fn apply(servers: &[IpAddr], domains: &[String], ifname: &str) -> Result<Applied> {
     if servers.is_empty() {
         return Ok(Applied {
             #[cfg(target_os = "macos")]
             key: None,
         });
     }
-    imp::apply(servers, ifname)
+    imp::apply(servers, domains, ifname)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn resolvectl_domain_args(ifname: &str, domains: &[String]) -> Vec<String> {
+    let mut args = vec!["domain".into(), ifname.into()];
+    if domains.is_empty() {
+        // "~." makes this link the route for every domain, not just a search
+        // domain, so nothing falls through to the physical interface's DNS.
+        args.push("~.".into());
+    } else {
+        for d in domains {
+            args.push(format!("~{d}"));
+        }
+    }
+    args
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn scutil_script(key: &str, servers: &[IpAddr], domains: &[String]) -> String {
+    let addrs: Vec<String> = servers.iter().map(IpAddr::to_string).collect();
+    // An empty supplemental match domain matches every name; otherwise only
+    // the listed domains are routed through the tunnel DNS servers.
+    let match_domains = if domains.is_empty() {
+        "\"\"".to_owned()
+    } else {
+        domains.join(" ")
+    };
+    format!(
+        "d.init\nd.add ServerAddresses * {}\nd.add SupplementalMatchDomains * {match_domains}\nset {key}\n",
+        addrs.join(" ")
+    )
 }
 
 impl Applied {
@@ -63,20 +94,25 @@ mod imp {
         Ok(())
     }
 
-    pub fn apply(servers: &[IpAddr], ifname: &str) -> Result<Applied> {
+    pub fn apply(servers: &[IpAddr], domains: &[String], ifname: &str) -> Result<Applied> {
         let mut dns = vec!["dns".to_owned(), ifname.to_owned()];
         dns.extend(servers.iter().map(IpAddr::to_string));
         run("resolvectl", &dns).context(
             "setting DNS through systemd-resolved; it needs to be running, or remove `dns` from the config and set DNS yourself",
         )?;
-        // "~." makes this link the route for every domain, not just a search
-        // domain, so nothing falls through to the physical interface's DNS.
-        run("resolvectl", &["domain".into(), ifname.into(), "~.".into()])?;
+        let domain_args = resolvectl_domain_args(ifname, domains);
+        run("resolvectl", &domain_args)?;
+        let default_route = if domains.is_empty() { "yes" } else { "no" };
         run(
             "resolvectl",
-            &["default-route".into(), ifname.into(), "yes".into()],
+            &["default-route".into(), ifname.into(), default_route.into()],
         )?;
-        tracing::info!(?servers, interface = ifname, "DNS goes through the tunnel");
+        tracing::info!(
+            ?servers,
+            ?domains,
+            interface = ifname,
+            "DNS goes through the tunnel"
+        );
         Ok(Applied {})
     }
 }
@@ -85,16 +121,15 @@ mod imp {
 mod imp {
     use super::*;
 
-    pub fn apply(servers: &[IpAddr], ifname: &str) -> Result<Applied> {
+    pub fn apply(servers: &[IpAddr], domains: &[String], ifname: &str) -> Result<Applied> {
         let key = format!("State:/Network/Service/vpnd-{ifname}/DNS");
-        let addrs: Vec<String> = servers.iter().map(IpAddr::to_string).collect();
-        // An empty supplemental match domain matches every name, so this
-        // resolver gets all queries rather than only some domains.
-        scutil(&format!(
-            "d.init\nd.add ServerAddresses * {}\nd.add SupplementalMatchDomains * \"\"\nset {key}\n",
-            addrs.join(" ")
-        ))?;
-        tracing::info!(?servers, interface = ifname, "DNS goes through the tunnel");
+        scutil(&scutil_script(&key, servers, domains))?;
+        tracing::info!(
+            ?servers,
+            ?domains,
+            interface = ifname,
+            "DNS goes through the tunnel"
+        );
         Ok(Applied { key: Some(key) })
     }
 }
@@ -105,7 +140,7 @@ mod imp {
 
     use super::*;
 
-    pub fn apply(_: &[IpAddr], _: &str) -> Result<Applied> {
+    pub fn apply(_: &[IpAddr], _: &[String], _: &str) -> Result<Applied> {
         bail!("`dns` isn't supported on this platform yet");
     }
 }
@@ -133,4 +168,32 @@ fn scutil(script: &str) -> Result<()> {
         bail!("scutil: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_full_and_split_dns_commands() {
+        let srv: Vec<IpAddr> = vec!["10.8.0.1".parse().unwrap()];
+        let split = vec!["home.arpa".to_owned(), "lan".to_owned()];
+
+        assert_eq!(
+            resolvectl_domain_args("vpn0", &[]),
+            ["domain", "vpn0", "~."]
+        );
+        assert_eq!(
+            resolvectl_domain_args("vpn0", &split),
+            ["domain", "vpn0", "~home.arpa", "~lan"]
+        );
+
+        let full = scutil_script("State:/k", &srv, &[]);
+        assert!(full.contains("SupplementalMatchDomains * \"\"\n"), "{full}");
+        let scoped = scutil_script("State:/k", &srv, &split);
+        assert!(
+            scoped.contains("SupplementalMatchDomains * home.arpa lan\n"),
+            "{scoped}"
+        );
+    }
 }
