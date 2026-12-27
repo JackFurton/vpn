@@ -215,6 +215,29 @@ enum PeerCommand {
         #[arg(long)]
         control: Option<PathBuf>,
     },
+    /// Print a client config as a single-line `vpnd1:` invite string
+    Export {
+        #[arg(short, long)]
+        config: PathBuf,
+    },
+    /// Import a `vpnd1:` invite string (or `-` to read stdin) into a 0600 config file
+    Import {
+        /// Invite string starting with `vpnd1:`, or `-` to read from stdin.
+        invite: String,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Overwrite output file if it already exists.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Render a client config (or its compact `vpnd1:` invite) as a terminal QR code
+    Qr {
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Encode the raw TOML config instead of the compact `vpnd1:` invite.
+        #[arg(long)]
+        raw: bool,
+    },
 }
 
 // One thread: the event loop is the only busy task. On a multi-thread
@@ -366,6 +389,30 @@ async fn main() -> Result<()> {
                         println!("{note}");
                     }
                 }
+            }
+            PeerCommand::Export { config } => {
+                let invite = vpnd::manage::export_invite(&config)?;
+                println!("{}", &*invite);
+            }
+            PeerCommand::Import {
+                invite,
+                output,
+                force,
+            } => {
+                let raw_invite = if invite == "-" {
+                    let mut buf = zeroize::Zeroizing::new(String::new());
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                    buf
+                } else {
+                    zeroize::Zeroizing::new(invite)
+                };
+                let cfg = vpnd::manage::import_invite(&raw_invite, &output, force)?;
+                println!("wrote {}", output.display());
+                print!("{}", cfg.format_summary());
+            }
+            PeerCommand::Qr { config, raw } => {
+                let qr = vpnd::manage::render_qr(&config, raw)?;
+                println!("{qr}");
             }
         },
         Command::Up {
