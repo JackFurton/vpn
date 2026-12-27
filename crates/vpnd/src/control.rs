@@ -57,7 +57,7 @@ pub enum Request {
     Show,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Status {
     pub interface: String,
     pub public_key: String,
@@ -70,7 +70,7 @@ pub struct Status {
     pub peers: Vec<PeerStatus>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PeerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -82,6 +82,8 @@ pub struct PeerStatus {
     pub persistent_keepalive: Option<u16>,
     pub has_session: bool,
     pub last_handshake_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_rtt_ms: Option<f64>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_packets: u64,
@@ -152,6 +154,7 @@ impl ConfigSnapshot {
                     persistent_keepalive: configured.and_then(|m| m.persistent_keepalive),
                     has_session: p.has_session,
                     last_handshake_secs: p.since_handshake.map(|d| d.as_secs()),
+                    handshake_rtt_ms: p.handshake_rtt.map(|d| d.as_secs_f64() * 1000.0),
                     rx_bytes: p.counters.rx_bytes,
                     tx_bytes: p.counters.tx_bytes,
                     rx_packets: p.counters.rx_packets,
@@ -513,6 +516,9 @@ pub fn format_status_with_rates(
         if let Some(secs) = peer.last_handshake_secs {
             let _ = writeln!(out, "  latest handshake: {}", format_ago(secs));
         }
+        if let Some(ms) = peer.handshake_rtt_ms {
+            let _ = writeln!(out, "  handshake rtt: {ms:.2} ms");
+        }
         let rate_suffix = rates
             .and_then(|m| m.get(&peer.public_key))
             .map(|r| {
@@ -661,6 +667,7 @@ mod tests {
                     handshakes: 2,
                 },
                 since_handshake: Some(Duration::from_secs(75)),
+                handshake_rtt: Some(Duration::from_micros(12_340)),
                 has_session: true,
             }],
             drops: vec![(DropReason::BadMac1, 3), (DropReason::Replay, 0)],
@@ -835,6 +842,7 @@ mod tests {
         assert!(rendered.contains("allowed ips: 10.9.0.2/32"));
         assert!(rendered.contains("session: up"));
         assert!(rendered.contains("latest handshake: 1 minute, 15 seconds ago"));
+        assert!(rendered.contains("handshake rtt: 12.34 ms"), "{rendered}");
         assert!(
             rendered.contains("transfer: 2.00 KiB received, 1.50 MiB sent (10 rx, 20 tx packets)")
         );
