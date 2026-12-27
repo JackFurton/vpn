@@ -196,6 +196,25 @@ enum PeerCommand {
         #[arg(long)]
         control: Option<PathBuf>,
     },
+    /// Generate and apply a fresh pre-shared key for an existing peer
+    RotatePsk {
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Peer name or base64 public key.
+        target: String,
+        /// Also update the server's preshared_key in this client config file.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Reload the running tunnel after updating the server config.
+        #[arg(long)]
+        reload: bool,
+        /// Running tunnel interface for --reload.
+        #[arg(short, long)]
+        interface: Option<String>,
+        /// Running tunnel control socket for --reload.
+        #[arg(long)]
+        control: Option<PathBuf>,
+    },
 }
 
 // One thread: the event loop is the only busy task. On a multi-thread
@@ -316,6 +335,31 @@ async fn main() -> Result<()> {
                 match res.name {
                     Some(name) => println!("removed peer {name} ({})", res.public_key),
                     None => println!("removed peer {}", res.public_key),
+                }
+                if let Some(path) = control_path {
+                    for note in vpnd::control::reload(&path, &res.updated_server_text).await? {
+                        println!("{note}");
+                    }
+                }
+            }
+            PeerCommand::RotatePsk {
+                config,
+                target,
+                out,
+                reload,
+                interface,
+                control,
+            } => {
+                let control_path = reload_target(reload, interface.as_deref(), control)?;
+                let res = vpnd::manage::peer_rotate_psk(&config, &target, out.as_deref())?;
+                match res.name {
+                    Some(name) => println!("rotated psk for {name} ({})", res.public_key),
+                    None => println!("rotated psk for {}", res.public_key),
+                }
+                if let Some(client_path) = res.updated_client {
+                    println!("updated client config {}", client_path.display());
+                } else {
+                    println!("preshared key: {}", res.preshared_key.to_base64());
                 }
                 if let Some(path) = control_path {
                     for note in vpnd::control::reload(&path, &res.updated_server_text).await? {
