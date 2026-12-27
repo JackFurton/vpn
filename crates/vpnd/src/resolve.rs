@@ -113,6 +113,7 @@ pub async fn resolve_peers(
             persistent_keepalive: p
                 .persistent_keepalive
                 .map(|s| Duration::from_secs(s.into())),
+            expires_at: p.expires_at.as_ref().map(|e| e.at()),
         });
     }
 
@@ -300,6 +301,7 @@ mod tests {
             }),
             allowed_ips: vec![],
             persistent_keepalive: None,
+            expires_at: None,
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = Arc::clone(&calls);

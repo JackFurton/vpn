@@ -94,6 +94,7 @@ fn device(c: &mut Criterion) {
         endpoint: Some(B),
         allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
         persistent_keepalive: None,
+        expires_at: None,
     });
     let mut b = Device::new(kb.private, MTU);
     b.add_peer(PeerConfig {
@@ -102,6 +103,7 @@ fn device(c: &mut Criterion) {
         endpoint: None,
         allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
         persistent_keepalive: None,
+        expires_at: None,
     });
     let now = Instant::now();
     let (mut out_a, mut out_b) = (Outbox::new(), Outbox::new());

@@ -27,6 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The peer may ping any address through us (full tunnel tests).
         allowed_ips: vec![allowed.parse()?],
         persistent_keepalive: None,
+        expires_at: None,
     });
     // Route replies back: everything goes to the one peer.
     eprintln!("echo_peer listening on {listen}");

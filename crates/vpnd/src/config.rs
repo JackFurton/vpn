@@ -9,6 +9,7 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -126,6 +127,136 @@ pub struct Interface {
     pub dns_domains: Vec<String>,
 }
 
+/// An RFC 3339 peer expiration timestamp (e.g. `2027-01-15T00:00:00Z` or
+/// `2027-01-15T12:30:00-05:00`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiresAt {
+    raw: String,
+    at: SystemTime,
+}
+
+impl ExpiresAt {
+    pub fn at(&self) -> SystemTime {
+        self.at
+    }
+
+    pub fn is_expired(&self, now: SystemTime) -> bool {
+        now >= self.at
+    }
+}
+
+impl fmt::Display for ExpiresAt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+impl FromStr for ExpiresAt {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        let bytes = s.as_bytes();
+        if bytes.len() < 20
+            || bytes[4] != b'-'
+            || bytes[7] != b'-'
+            || bytes[13] != b':'
+            || bytes[16] != b':'
+        {
+            return Err("expected RFC 3339 timestamp like 2027-01-15T00:00:00Z".into());
+        }
+        if !matches!(bytes[10], b'T' | b't') {
+            return Err("expected 'T' separator between date and time".into());
+        }
+        let year: i64 = s[0..4].parse().map_err(|_| "invalid year")?;
+        let month: u32 = s[5..7].parse().map_err(|_| "invalid month")?;
+        let day: u32 = s[8..10].parse().map_err(|_| "invalid day")?;
+        let hour: u32 = s[11..13].parse().map_err(|_| "invalid hour")?;
+        let min: u32 = s[14..16].parse().map_err(|_| "invalid minute")?;
+        let sec: u32 = s[17..19].parse().map_err(|_| "invalid second")?;
+
+        if !(1..=12).contains(&month) {
+            return Err(format!("month {month} out of range 1..=12"));
+        }
+        let max_day = days_in_month(year, month);
+        if day < 1 || day > max_day {
+            return Err(format!("day {day} out of range 1..={max_day}"));
+        }
+        if hour > 23 || min > 59 || sec > 59 {
+            return Err("time component out of range".into());
+        }
+
+        let mut rest = &s[19..];
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return Err("empty fractional seconds".into());
+            }
+            rest = &after_dot[digits..];
+        }
+
+        let offset_secs: i64 = if matches!(rest, "Z" | "z") {
+            0
+        } else if rest.len() == 6
+            && matches!(rest.as_bytes()[0], b'+' | b'-')
+            && rest.as_bytes()[3] == b':'
+        {
+            let sign = if rest.as_bytes()[0] == b'+' { 1 } else { -1 };
+            let oh: i64 = rest[1..3].parse().map_err(|_| "invalid offset hour")?;
+            let om: i64 = rest[4..6].parse().map_err(|_| "invalid offset minute")?;
+            if oh > 23 || om > 59 {
+                return Err("timezone offset out of range".into());
+            }
+            sign * (oh * 3600 + om * 60)
+        } else {
+            return Err("expected timezone offset 'Z' or '+/-HH:MM'".into());
+        };
+
+        let days = days_from_civil(year, month, day);
+        let unix_secs =
+            days * 86_400 + i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec)
+                - offset_secs;
+        let at = if unix_secs >= 0 {
+            UNIX_EPOCH + Duration::from_secs(unix_secs as u64)
+        } else {
+            UNIX_EPOCH
+                .checked_sub(Duration::from_secs(unix_secs.unsigned_abs()))
+                .ok_or("timestamp out of range")?
+        };
+        Ok(Self {
+            raw: s.to_owned(),
+            at,
+        })
+    }
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let m = i64::from(m);
+    let d = i64::from(d);
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 #[derive(Debug, Clone)]
 pub struct Peer {
     pub name: Option<String>,
@@ -134,6 +265,7 @@ pub struct Peer {
     pub endpoint: Option<Endpoint>,
     pub allowed_ips: Vec<IpNet>,
     pub persistent_keepalive: Option<u16>,
+    pub expires_at: Option<ExpiresAt>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -191,6 +323,12 @@ pub enum ConfigError {
     DnsDomainsWithoutDns,
     #[error("invalid dns_domains entry {0:?}")]
     InvalidDnsDomain(String),
+    #[error("peer {index}: expires_at {value:?}: {reason}")]
+    InvalidExpiresAt {
+        index: usize,
+        value: String,
+        reason: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -225,6 +363,7 @@ struct RawPeer {
     #[serde(default)]
     allowed_ips: Vec<IpNet>,
     persistent_keepalive: Option<u16>,
+    expires_at: Option<String>,
 }
 
 impl Config {
@@ -271,15 +410,31 @@ impl Config {
             }
         }
         let _ = writeln!(out, "mtu: {}", i.mtu);
-        let names: Vec<&str> = self
+        let now = SystemTime::now();
+        let names: Vec<String> = self
             .peers
             .iter()
-            .filter_map(|p| p.name.as_deref())
+            .filter_map(|p| {
+                let name = p.name.as_deref()?;
+                if p.expires_at.as_ref().is_some_and(|e| e.is_expired(now)) {
+                    Some(format!("{name} [expired]"))
+                } else {
+                    Some(name.to_owned())
+                }
+            })
             .collect();
+        let expired_count = self
+            .peers
+            .iter()
+            .filter(|p| p.expires_at.as_ref().is_some_and(|e| e.is_expired(now)))
+            .count();
         if names.is_empty() {
             let _ = writeln!(out, "peers: {}", self.peers.len());
         } else {
             let _ = writeln!(out, "peers: {} ({})", self.peers.len(), names.join(", "));
+        }
+        if expired_count > 0 {
+            let _ = writeln!(out, "warning: {expired_count} peer(s) expired");
         }
         out
     }
@@ -380,6 +535,17 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
                     })
             })
             .transpose()?;
+        let expires_at = p
+            .expires_at
+            .map(|raw| {
+                raw.parse::<ExpiresAt>()
+                    .map_err(|reason| ConfigError::InvalidExpiresAt {
+                        index,
+                        value: raw,
+                        reason,
+                    })
+            })
+            .transpose()?;
         peers.push(Peer {
             name: p.name,
             public_key,
@@ -387,6 +553,7 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
             endpoint,
             allowed_ips: p.allowed_ips,
             persistent_keepalive: p.persistent_keepalive,
+            expires_at,
         });
     }
 
@@ -740,5 +907,24 @@ mod tests {
             key().public.to_base64()
         ));
         assert!(err(&bad).starts_with("peer 0: preshared_key"));
+    }
+
+    #[test]
+    fn parses_and_validates_expires_at() {
+        let z: ExpiresAt = "2027-01-15T00:00:00Z".parse().unwrap();
+        let off: ExpiresAt = "2027-01-15T02:00:00+02:00".parse().unwrap();
+        assert_eq!(z.at(), off.at());
+        assert!("2024-02-29T12:00:00Z".parse::<ExpiresAt>().is_ok());
+        assert!("2025-02-29T12:00:00Z".parse::<ExpiresAt>().is_err());
+        assert!("not-a-date".parse::<ExpiresAt>().is_err());
+
+        let text = config(&format!(
+            "[[peer]]\nname = \"guest\"\npublic_key = \"{}\"\nexpires_at = \"2000-01-01T00:00:00Z\"\n",
+            key().public.to_base64()
+        ));
+        let c = Config::parse(&text).unwrap();
+        let summary = c.format_summary();
+        assert!(summary.contains("guest [expired]"), "{summary}");
+        assert!(summary.contains("warning: 1 peer(s) expired"), "{summary}");
     }
 }
