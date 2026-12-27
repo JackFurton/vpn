@@ -431,7 +431,31 @@ fn pskgen_and_peer_add_with_psk() {
     );
     let srv = Config::load(&server).unwrap();
     let cli = Config::load(&client).unwrap();
-    assert!(srv.peers[0].preshared_key.is_some());
-    assert_eq!(srv.peers[0].preshared_key, cli.peers[0].preshared_key);
+    let initial_psk = srv.peers[0].preshared_key.clone().unwrap();
+    assert_eq!(Some(initial_psk.clone()), cli.peers[0].preshared_key);
+
+    // Rotate PSK and verify both configs get the same new key.
+    let rot = vpnd()
+        .args([
+            "peer",
+            "rotate-psk",
+            "-c",
+            server.to_str().unwrap(),
+            "laptop",
+            "--out",
+            client.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rot.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rot.stderr)
+    );
+    let srv2 = Config::load(&server).unwrap();
+    let cli2 = Config::load(&client).unwrap();
+    let rotated_psk = srv2.peers[0].preshared_key.clone().unwrap();
+    assert_ne!(rotated_psk, initial_psk);
+    assert_eq!(Some(rotated_psk), cli2.peers[0].preshared_key);
     fs::remove_dir_all(dir).unwrap();
 }

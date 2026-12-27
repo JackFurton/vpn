@@ -66,6 +66,14 @@ pub struct PeerRmResult {
     pub updated_server_text: Zeroizing<String>,
 }
 
+pub struct RotatePskResult {
+    pub name: Option<String>,
+    pub public_key: String,
+    pub preshared_key: PresharedKey,
+    pub updated_client: Option<PathBuf>,
+    pub updated_server_text: Zeroizing<String>,
+}
+
 pub fn init(opts: InitOptions) -> Result<InitResult> {
     if !opts.force && opts.output.exists() {
         bail!(
@@ -233,6 +241,51 @@ pub fn peer_rm(server_config: &Path, target: &str) -> Result<PeerRmResult> {
     })
 }
 
+pub fn peer_rotate_psk(
+    server_config: &Path,
+    target: &str,
+    client_config: Option<&Path>,
+) -> Result<RotatePskResult> {
+    let raw_server = read_secret_file(server_config)?;
+    let server =
+        Config::parse(&raw_server).with_context(|| format!("in {}", server_config.display()))?;
+
+    let matched = server
+        .peers
+        .iter()
+        .find(|p| p.name.as_deref() == Some(target) || p.public_key.to_base64() == target)
+        .with_context(|| format!("no peer with name or public key {target:?}"))?;
+    let name = matched.name.clone();
+    let public_key = matched.public_key.to_base64();
+    let server_pub = server.interface.private_key.public_key().to_base64();
+
+    let new_psk = PresharedKey::generate().context("generating pre-shared key")?;
+    let psk_b64 = Zeroizing::new(new_psk.to_base64());
+
+    let updated_server = Zeroizing::new(set_peer_psk(&raw_server, &public_key, &psk_b64)?);
+    Config::parse(&updated_server).context("validating updated server config")?;
+
+    let updated_client = if let Some(client_path) = client_config {
+        let raw_client = read_secret_file(client_path)?;
+        Config::parse(&raw_client).with_context(|| format!("in {}", client_path.display()))?;
+        let updated_client_text = Zeroizing::new(set_peer_psk(&raw_client, &server_pub, &psk_b64)?);
+        Config::parse(&updated_client_text).context("validating updated client config")?;
+        write_secret_file(client_path, &updated_client_text, true)?;
+        Some(client_path.to_path_buf())
+    } else {
+        None
+    };
+
+    write_secret_file(server_config, &updated_server, true)?;
+    Ok(RotatePskResult {
+        name,
+        public_key,
+        preshared_key: new_psk,
+        updated_client,
+        updated_server_text: updated_server,
+    })
+}
+
 /// Picks the next unused host IP inside the server's first interface subnet.
 pub fn next_free_host(config: &Config) -> Result<IpNet> {
     let subnet = config
@@ -334,9 +387,7 @@ struct PeerHeaderOnly {
     public_key: Option<String>,
 }
 
-/// Removes the `[[peer]]` block matching `public_key`, preserving comments and
-/// formatting everywhere else in the file.
-fn remove_peer_block(text: &str, public_key: &str) -> Result<String> {
+fn split_blocks(text: &str) -> Vec<(bool, String)> {
     let mut blocks: Vec<(bool, String)> = Vec::new();
     let mut current = String::new();
     let mut current_is_peer = false;
@@ -359,18 +410,24 @@ fn remove_peer_block(text: &str, public_key: &str) -> Result<String> {
     if !current.is_empty() {
         blocks.push((current_is_peer, current));
     }
+    blocks
+}
 
+fn block_matches_peer(block: &str, public_key: &str) -> bool {
+    let body = block.split_once('\n').map_or("", |(_, rest)| rest);
+    toml::from_str::<PeerHeaderOnly>(body)
+        .is_ok_and(|parsed| parsed.public_key.as_deref() == Some(public_key))
+}
+
+/// Removes the `[[peer]]` block matching `public_key`, preserving comments and
+/// formatting everywhere else in the file.
+fn remove_peer_block(text: &str, public_key: &str) -> Result<String> {
     let mut removed = false;
     let mut out = String::with_capacity(text.len());
-    for (is_peer, block) in blocks {
-        if is_peer && !removed {
-            let body = block.split_once('\n').map_or("", |(_, rest)| rest);
-            if let Ok(parsed) = toml::from_str::<PeerHeaderOnly>(body)
-                && parsed.public_key.as_deref() == Some(public_key)
-            {
-                removed = true;
-                continue;
-            }
+    for (is_peer, block) in split_blocks(text) {
+        if is_peer && !removed && block_matches_peer(&block, public_key) {
+            removed = true;
+            continue;
         }
         out.push_str(&block);
     }
@@ -384,6 +441,67 @@ fn remove_peer_block(text: &str, public_key: &str) -> Result<String> {
         result.push('\n');
     }
     Ok(result)
+}
+
+/// Replaces or inserts `preshared_key` inside the `[[peer]]` block matching
+/// `public_key`, preserving comments and formatting everywhere else.
+fn set_peer_psk(text: &str, public_key: &str, new_psk: &str) -> Result<String> {
+    let mut updated = false;
+    let mut out = String::with_capacity(text.len() + 64);
+    for (is_peer, block) in split_blocks(text) {
+        if is_peer && !updated && block_matches_peer(&block, public_key) {
+            updated = true;
+            let mut replaced_line = false;
+            let mut inserted_after_key = false;
+            let mut lines_out = String::with_capacity(block.len() + 64);
+            for line in block.split_inclusive('\n') {
+                let key = line.split_once('=').map(|(k, _)| k.trim());
+                if key == Some("preshared_key") {
+                    let _ = writeln!(lines_out, "preshared_key = \"{new_psk}\"");
+                    replaced_line = true;
+                } else {
+                    lines_out.push_str(line);
+                    if !line.ends_with('\n') && key.is_some() {
+                        lines_out.push('\n');
+                    }
+                    if key == Some("public_key") && !replaced_line {
+                        inserted_after_key = true;
+                        // Wait until loop end if there's an existing preshared_key line below.
+                    }
+                }
+            }
+            if !replaced_line {
+                let mut rebuilt = String::with_capacity(block.len() + 64);
+                let mut done = false;
+                for line in block.split_inclusive('\n') {
+                    let key = line.split_once('=').map(|(k, _)| k.trim());
+                    rebuilt.push_str(line);
+                    if inserted_after_key && !done && key == Some("public_key") {
+                        if !line.ends_with('\n') {
+                            rebuilt.push('\n');
+                        }
+                        let _ = writeln!(rebuilt, "preshared_key = \"{new_psk}\"");
+                        done = true;
+                    }
+                }
+                if !done {
+                    if !rebuilt.ends_with('\n') {
+                        rebuilt.push('\n');
+                    }
+                    let _ = writeln!(rebuilt, "preshared_key = \"{new_psk}\"");
+                }
+                out.push_str(&rebuilt);
+            } else {
+                out.push_str(&lines_out);
+            }
+        } else {
+            out.push_str(&block);
+        }
+    }
+    if !updated {
+        bail!("could not locate peer block for {public_key}");
+    }
+    Ok(out)
 }
 
 fn read_secret_file(path: &Path) -> Result<Zeroizing<String>> {
