@@ -108,6 +108,22 @@ pub fn render(stats: &Stats, names: &HashMap<PublicKey, String>) -> String {
             );
         }
     }
+    header(
+        &mut out,
+        "vpn_peer_handshake_rtt_seconds",
+        "Round-trip time of the last completed handshake initiated to the peer.",
+        "gauge",
+    );
+    for p in &stats.peers {
+        if let Some(rtt) = p.handshake_rtt {
+            let _ = writeln!(
+                out,
+                "vpn_peer_handshake_rtt_seconds{{{}}} {:.6}",
+                peer_labels(&p.public_key, names),
+                rtt.as_secs_f64()
+            );
+        }
+    }
 
     header(
         &mut out,
@@ -249,6 +265,16 @@ mod tests {
         assert!(named.contains(&format!(
             "vpn_peer_session_up{{peer=\"{peer}\",name=\"laptop\"}} 0\n"
         )));
+
+        let mut with_rtt = s;
+        with_rtt.peers[0].handshake_rtt = Some(Duration::from_micros(12_340));
+        let rendered_rtt = render(&with_rtt, &names);
+        assert!(
+            rendered_rtt.contains(&format!(
+                "vpn_peer_handshake_rtt_seconds{{peer=\"{peer}\",name=\"laptop\"}} 0.012340\n"
+            )),
+            "{rendered_rtt}"
+        );
     }
 
     #[test]

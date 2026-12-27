@@ -164,6 +164,7 @@ pub struct PeerStats {
     pub endpoint: Option<SocketAddr>,
     pub counters: PeerCounters,
     pub since_handshake: Option<Duration>,
+    pub handshake_rtt: Option<Duration>,
     pub has_session: bool,
 }
 
@@ -446,6 +447,7 @@ struct Peer {
     cookie: Option<(Cookie, Instant)>,
     counters: PeerCounters,
     last_handshake: Option<Instant>,
+    handshake_rtt: Option<Duration>,
 }
 
 impl Peer {
@@ -455,6 +457,7 @@ impl Peer {
             cookie: None,
             counters: PeerCounters::default(),
             last_handshake: None,
+            handshake_rtt: None,
             public_key: c.public_key,
             preshared_key: c.preshared_key,
             endpoint: c.endpoint,
@@ -708,6 +711,7 @@ impl Device {
                     endpoint: p.endpoint,
                     counters: p.counters,
                     since_handshake: p.last_handshake.map(|t| now.saturating_duration_since(t)),
+                    handshake_rtt: p.handshake_rtt,
                     has_session: p.current.as_ref().is_some_and(|s| !s.expired(now)),
                 })
                 .collect(),
@@ -1184,12 +1188,14 @@ impl Device {
         };
         let peer = &mut self.peers[i];
         let attempt = peer.attempt.as_mut().expect("found above");
+        let sent_at = attempt.last_sent;
         let initiator = attempt.initiator.take().expect("found above");
         match initiator.finish(m) {
             Ok(session) => {
                 peer.attempt = None;
                 peer.counters.handshakes += 1;
                 peer.last_handshake = Some(now);
+                peer.handshake_rtt = Some(now.saturating_duration_since(sent_at));
                 peer.promote(Slot {
                     session,
                     born: now,
@@ -2278,5 +2284,18 @@ mod tests {
         net.pump(A, out);
         let (_, delivered) = net.send_a(&to_b(3));
         assert_eq!(delivered, vec![to_b(3)]);
+    }
+
+    #[test]
+    fn records_handshake_rtt() {
+        let mut net = Net::new();
+        let mut out = Outbox::new();
+        net.a.handle_tun(&to_b(1), net.now, &mut out);
+        // Simulate 42ms round-trip time between initiation and response.
+        let rtt = Duration::from_millis(42);
+        net.now += rtt;
+        net.pump(A, out);
+        let stats = net.a.stats(net.now);
+        assert_eq!(stats.peers[0].handshake_rtt, Some(rtt));
     }
 }
