@@ -29,14 +29,15 @@ fn ipv4(len: usize, src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
 fn sessions() -> (Session, Session) {
     let (i, r) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
     let mut init = [0; HANDSHAKE_INIT_LEN];
-    let initiator = Initiator::start(&i.private, &r.public, 1, Tai64N::now(), &mut init).unwrap();
+    let initiator =
+        Initiator::start(&i.private, &r.public, None, 1, Tai64N::now(), &mut init).unwrap();
     let Ok(Message::HandshakeInit(msg)) = Message::parse(&init) else {
         unreachable!()
     };
     let mut resp = [0; HANDSHAKE_RESPONSE_LEN];
     let responder = read_init(&r.private, &msg)
         .unwrap()
-        .accept(None, 2, &mut resp)
+        .accept(None, None, 2, &mut resp)
         .unwrap();
     let Ok(Message::HandshakeResponse(msg)) = Message::parse(&resp) else {
         unreachable!()
@@ -89,6 +90,7 @@ fn device(c: &mut Criterion) {
     let mut a = Device::new(ka.private, MTU);
     a.add_peer(PeerConfig {
         public_key: kb.public,
+        preshared_key: None,
         endpoint: Some(B),
         allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
         persistent_keepalive: None,
@@ -96,6 +98,7 @@ fn device(c: &mut Criterion) {
     let mut b = Device::new(kb.private, MTU);
     b.add_peer(PeerConfig {
         public_key: ka.public,
+        preshared_key: None,
         endpoint: None,
         allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
         persistent_keepalive: None,

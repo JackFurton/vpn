@@ -107,6 +107,7 @@ pub async fn resolve_peers(
         };
         resolved.push(PeerConfig {
             public_key: p.public_key.clone(),
+            preshared_key: p.preshared_key.clone(),
             endpoint,
             allowed_ips: p.allowed_ips.clone(),
             persistent_keepalive: p
@@ -292,6 +293,7 @@ mod tests {
         let peer = config::Peer {
             name: Some("srv".into()),
             public_key: pk.clone(),
+            preshared_key: None,
             endpoint: Some(Endpoint::Host {
                 host: "vpn.example.test".into(),
                 port: 51820,

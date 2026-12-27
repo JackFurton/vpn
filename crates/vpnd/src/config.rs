@@ -12,7 +12,7 @@ use std::str::FromStr;
 
 use ipnet::IpNet;
 use serde::Deserialize;
-use vpn_proto::keys::{KeyError, PrivateKey, PublicKey};
+use vpn_proto::keys::{KeyError, PresharedKey, PrivateKey, PublicKey};
 use zeroize::Zeroizing;
 
 pub const DEFAULT_MTU: u16 = 1420;
@@ -128,6 +128,7 @@ pub struct Interface {
 pub struct Peer {
     pub name: Option<String>,
     pub public_key: PublicKey,
+    pub preshared_key: Option<PresharedKey>,
     pub endpoint: Option<Endpoint>,
     pub allowed_ips: Vec<IpNet>,
     pub persistent_keepalive: Option<u16>,
@@ -146,6 +147,8 @@ pub enum ConfigError {
     PrivateKey(KeyError),
     #[error("peer {index}: public_key: {source}")]
     PublicKey { index: usize, source: KeyError },
+    #[error("peer {index}: preshared_key: {source}")]
+    PresharedKey { index: usize, source: KeyError },
     #[error("interface needs at least one address")]
     NoAddress,
     #[error("listen_port 0 isn't valid, leave it out to pick a random port")]
@@ -209,6 +212,7 @@ struct RawInterface {
 struct RawPeer {
     name: Option<String>,
     public_key: String,
+    preshared_key: Option<String>,
     endpoint: Option<String>,
     #[serde(default)]
     allowed_ips: Vec<IpNet>,
@@ -338,6 +342,14 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
                 });
             }
         }
+        let preshared_key = p
+            .preshared_key
+            .map(|raw| {
+                Zeroizing::new(raw)
+                    .parse::<PresharedKey>()
+                    .map_err(|source| ConfigError::PresharedKey { index, source })
+            })
+            .transpose()?;
         let endpoint = p
             .endpoint
             .map(|raw| {
@@ -352,6 +364,7 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
         peers.push(Peer {
             name: p.name,
             public_key,
+            preshared_key,
             endpoint,
             allowed_ips: p.allowed_ips,
             persistent_keepalive: p.persistent_keepalive,
@@ -659,5 +672,23 @@ mod tests {
             err(&config(&format!("{}{}", p("laptop"), p("laptop"))))
                 .contains("same name \"laptop\"")
         );
+    }
+
+    #[test]
+    fn parses_and_validates_preshared_key() {
+        let psk = PresharedKey::generate().unwrap();
+        let text = config(&format!(
+            "[[peer]]\npublic_key = \"{}\"\npreshared_key = \"{}\"\n",
+            key().public.to_base64(),
+            psk.to_base64()
+        ));
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.peers[0].preshared_key, Some(psk));
+
+        let bad = config(&format!(
+            "[[peer]]\npublic_key = \"{}\"\npreshared_key = \"nope\"\n",
+            key().public.to_base64()
+        ));
+        assert!(err(&bad).starts_with("peer 0: preshared_key"));
     }
 }

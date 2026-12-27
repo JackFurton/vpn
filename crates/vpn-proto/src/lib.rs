@@ -13,5 +13,6 @@ pub mod replay;
 pub mod session;
 pub mod wire;
 
-/// Same primitives WireGuard uses. Changing this breaks wire compatibility.
-pub const NOISE_PARAMS: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+/// Same primitives WireGuard uses (v2: `IKpsk2` with optional per-peer PSK).
+/// Changing this breaks wire compatibility.
+pub const NOISE_PARAMS: &str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";

@@ -27,6 +27,21 @@ pub struct PublicKey([u8; KEY_LEN]);
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct PrivateKey([u8; KEY_LEN]);
 
+/// Optional 32-byte symmetric pre-shared key mixed into the `IKpsk2` handshake
+/// for post-quantum hedging. Wiped from memory on drop.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct PresharedKey([u8; KEY_LEN]);
+
+impl PresharedKey {
+    pub const ZERO: Self = Self([0; KEY_LEN]);
+
+    pub fn generate() -> Result<Self, KeyError> {
+        let mut psk = Self([0; KEY_LEN]);
+        getrandom::fill(&mut psk.0).map_err(KeyError::Generate)?;
+        Ok(psk)
+    }
+}
+
 pub struct KeyPair {
     pub private: PrivateKey,
     pub public: PublicKey,
@@ -83,6 +98,7 @@ macro_rules! key_impls {
 
 key_impls!(PublicKey);
 key_impls!(PrivateKey);
+key_impls!(PresharedKey);
 
 impl fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -94,6 +110,13 @@ impl fmt::Debug for PublicKey {
 impl fmt::Debug for PrivateKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PrivateKey(<redacted>)")
+    }
+}
+
+// Keeps pre-shared keys out of logs and panic messages.
+impl fmt::Debug for PresharedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PresharedKey(<redacted>)")
     }
 }
 
@@ -152,5 +175,18 @@ mod tests {
     fn private_key_debug_is_redacted() {
         let kp = KeyPair::generate().unwrap();
         assert!(!format!("{:?}", kp.private).contains(&kp.private.to_base64()));
+    }
+
+    #[test]
+    fn preshared_key_round_trips_redacts_and_zeroizes() {
+        fn wiped_on_drop<T: ZeroizeOnDrop>() {}
+        wiped_on_drop::<PresharedKey>();
+        let mut psk = PresharedKey::generate().unwrap();
+        let b64 = psk.to_base64();
+        let parsed: PresharedKey = b64.parse().unwrap();
+        assert_eq!(parsed, psk);
+        assert!(!format!("{psk:?}").contains(&b64));
+        psk.zeroize();
+        assert_eq!(psk, PresharedKey::ZERO);
     }
 }

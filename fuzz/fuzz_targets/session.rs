@@ -106,10 +106,10 @@ fn expected(padded: &[u8]) -> Result<Vec<u8>, TransportError> {
 fn sessions() -> (Session, Session) {
     let (ia, ib) = (PrivateKey::from_bytes([1; 32]), PrivateKey::from_bytes([2; 32]));
     let mut init = [0; HANDSHAKE_INIT_LEN];
-    let initiator = Initiator::start(&ia, &ib.public_key(), 1, Tai64N::now(), &mut init).unwrap();
+    let initiator = Initiator::start(&ia, &ib.public_key(), None, 1, Tai64N::now(), &mut init).unwrap();
     let Ok(Message::HandshakeInit(m)) = Message::parse(&init) else { unreachable!() };
     let mut resp = [0; HANDSHAKE_RESPONSE_LEN];
-    let responder = read_init(&ib, &m).unwrap().accept(None, 2, &mut resp).unwrap();
+    let responder = read_init(&ib, &m).unwrap().accept(None, None, 2, &mut resp).unwrap();
     let Ok(Message::HandshakeResponse(m)) = Message::parse(&resp) else { unreachable!() };
     (initiator.finish(&m).unwrap(), responder)
 }

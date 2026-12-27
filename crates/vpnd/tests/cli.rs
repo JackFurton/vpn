@@ -384,3 +384,54 @@ fn generates_shell_completions() {
         assert!(stdout.contains("vpnd"), "{shell}: empty completions");
     }
 }
+
+#[test]
+fn pskgen_and_peer_add_with_psk() {
+    let psk_out = vpnd().arg("pskgen").output().unwrap();
+    assert!(psk_out.status.success());
+    let psk_str = String::from_utf8_lossy(&psk_out.stdout);
+    let psk: vpn_proto::keys::PresharedKey = psk_str.trim().parse().unwrap();
+    assert_eq!(psk.as_bytes().len(), 32);
+
+    let dir = temp_dir("psk");
+    let server = dir.join("server.toml");
+    let client = dir.join("client.toml");
+    assert!(
+        vpnd()
+            .args([
+                "init",
+                "-o",
+                server.to_str().unwrap(),
+                "--address",
+                "10.8.0.1/24",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let out = vpnd()
+        .args([
+            "peer",
+            "add",
+            "-c",
+            server.to_str().unwrap(),
+            "--name",
+            "laptop",
+            "--psk",
+            "--out",
+            client.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let srv = Config::load(&server).unwrap();
+    let cli = Config::load(&client).unwrap();
+    assert!(srv.peers[0].preshared_key.is_some());
+    assert_eq!(srv.peers[0].preshared_key, cli.peers[0].preshared_key);
+    fs::remove_dir_all(dir).unwrap();
+}

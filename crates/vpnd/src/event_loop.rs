@@ -382,6 +382,7 @@ mod tests {
         let mut a = Device::new(ka.private, 1420);
         a.add_peer(PeerConfig {
             public_key: kb.public,
+            preshared_key: None,
             endpoint: Some(SocketAddr::from(([127, 0, 0, 1], b_port))),
             allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
             persistent_keepalive: None,
@@ -389,6 +390,7 @@ mod tests {
         let mut b = Device::new(kb.private, 1420);
         b.add_peer(PeerConfig {
             public_key: ka.public,
+            preshared_key: None,
             endpoint: None,
             allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
             persistent_keepalive: None,
@@ -503,6 +505,7 @@ mod tests {
         let mut a_dev = Device::new(ka.private, 1420);
         a_dev.add_peer(PeerConfig {
             public_key: kb.public.clone(),
+            preshared_key: None,
             // Simulate a startup DNS failure: no endpoint yet, keepalive set.
             endpoint: None,
             allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
@@ -511,6 +514,7 @@ mod tests {
         let mut b_dev = Device::new(kb.private, 1420);
         b_dev.add_peer(PeerConfig {
             public_key: ka.public,
+            preshared_key: None,
             endpoint: None,
             allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
             persistent_keepalive: None,

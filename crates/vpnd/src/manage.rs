@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::Deserialize;
-use vpn_proto::keys::{KeyPair, PublicKey};
+use vpn_proto::keys::{KeyPair, PresharedKey, PublicKey};
 use zeroize::Zeroizing;
 
 use crate::config::{Config, Endpoint};
@@ -47,12 +47,14 @@ pub struct PeerAddOptions {
     pub keepalive: Option<u16>,
     pub full_tunnel: bool,
     pub out: Option<PathBuf>,
+    pub psk: bool,
     pub force: bool,
 }
 
 pub struct PeerAddResult {
     pub name: Option<String>,
     pub public_key: String,
+    pub preshared_key: Option<PresharedKey>,
     pub allowed_ips: Vec<IpNet>,
     pub client_config: Option<PathBuf>,
     pub updated_server_text: Zeroizing<String>,
@@ -131,6 +133,12 @@ pub fn peer_add(opts: PeerAddOptions) -> Result<PeerAddResult> {
         }
     };
 
+    let preshared_key = opts
+        .psk
+        .then(PresharedKey::generate)
+        .transpose()
+        .context("generating pre-shared key")?;
+
     let mut updated_server = Zeroizing::new(raw_server.to_string());
     if !updated_server.is_empty() && !updated_server.ends_with('\n') {
         updated_server.push('\n');
@@ -147,6 +155,9 @@ pub fn peer_add(opts: PeerAddOptions) -> Result<PeerAddResult> {
         "public_key = \"{}\"",
         client_pub.to_base64()
     );
+    if let Some(psk) = &preshared_key {
+        let _ = writeln!(updated_server, "preshared_key = \"{}\"", psk.to_base64());
+    }
     let _ = writeln!(updated_server, "allowed_ips = {}", fmt_list(&allowed_ips));
 
     Config::parse(&updated_server).context("validating updated server config")?;
@@ -171,6 +182,9 @@ pub fn peer_add(opts: PeerAddOptions) -> Result<PeerAddResult> {
             "public_key = \"{}\"",
             server.interface.private_key.public_key().to_base64()
         );
+        if let Some(psk) = &preshared_key {
+            let _ = writeln!(client_text, "preshared_key = \"{}\"", psk.to_base64());
+        }
         if let Some(ep) = &opts.endpoint {
             let _ = writeln!(client_text, "endpoint = \"{ep}\"");
         }
@@ -190,6 +204,7 @@ pub fn peer_add(opts: PeerAddOptions) -> Result<PeerAddResult> {
     Ok(PeerAddResult {
         name: opts.name,
         public_key: client_pub.to_base64(),
+        preshared_key,
         allowed_ips,
         client_config,
         updated_server_text: updated_server,

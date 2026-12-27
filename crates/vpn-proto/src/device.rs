@@ -17,7 +17,7 @@ use crate::cookie::{COOKIE_USE_LIFETIME, Cookie, CookieJar, MacKeys};
 use crate::crypt::Crypt;
 use crate::handshake::{HandshakeError, InitReceived, Initiator, Tai64N, read_init};
 use crate::ip::IpHeader;
-use crate::keys::{PrivateKey, PublicKey};
+use crate::keys::{PresharedKey, PrivateKey, PublicKey};
 use crate::ratelimit::{COOKIE_REPLIES_PER_SEC, COOKIE_REPLY_BURST, GlobalLimiter, SourceLimiter};
 use crate::session::{Session, TransportError};
 use crate::wire::{
@@ -367,6 +367,7 @@ impl Outbox {
 
 pub struct PeerConfig {
     pub public_key: PublicKey,
+    pub preshared_key: Option<PresharedKey>,
     pub endpoint: Option<SocketAddr>,
     pub allowed_ips: Vec<IpNet>,
     /// Send a keepalive this often when idle, to hold NAT mappings open.
@@ -416,6 +417,7 @@ enum Which {
 
 struct Peer {
     public_key: PublicKey,
+    preshared_key: Option<PresharedKey>,
     endpoint: Option<SocketAddr>,
     /// The endpoint the config gave, which `endpoint` roams away from.
     configured_endpoint: Option<SocketAddr>,
@@ -454,6 +456,7 @@ impl Peer {
             counters: PeerCounters::default(),
             last_handshake: None,
             public_key: c.public_key,
+            preshared_key: c.preshared_key,
             endpoint: c.endpoint,
             configured_endpoint: c.endpoint,
             allowed_ips: c.allowed_ips,
@@ -616,6 +619,15 @@ impl Device {
                     self.endpoints_changed |= move_endpoint(&mut peer.endpoint, to);
                 }
                 peer.configured_endpoint = c.endpoint;
+            }
+            if c.preshared_key != peer.preshared_key {
+                // Drop sessions derived with the old PSK so a rotation or
+                // revocation takes effect immediately on the next handshake.
+                peer.preshared_key = c.preshared_key;
+                peer.current = None;
+                peer.previous = None;
+                peer.next = None;
+                peer.attempt = None;
             }
             peer.persistent_keepalive = c.persistent_keepalive;
             peer.allowed_ips = c.allowed_ips;
@@ -1029,6 +1041,7 @@ impl Device {
             initiator = Some(Initiator::start(
                 private,
                 &peer.public_key,
+                peer.preshared_key.as_ref(),
                 index,
                 Tai64N::now(),
                 msg,
@@ -1128,7 +1141,15 @@ impl Device {
         let index = self.fresh_index();
         let peer = &mut self.peers[i];
         let timestamp = received.timestamp();
-        match respond(received, peer.last_init, index, &peer.keys, from, out) {
+        match respond(
+            received,
+            peer.preshared_key.as_ref(),
+            peer.last_init,
+            index,
+            &peer.keys,
+            from,
+            out,
+        ) {
             Ok(session) => {
                 peer.last_init = Some(timestamp);
                 // The initiation proved the sender holds the peer's key and
@@ -1332,6 +1353,7 @@ impl Device {
 
 fn respond(
     received: InitReceived,
+    psk: Option<&PresharedKey>,
     last_init: Option<Tai64N>,
     index: u32,
     keys: &MacKeys,
@@ -1341,7 +1363,7 @@ fn respond(
     let mut session = None;
     out.push(Dest::Udp(to), HANDSHAKE_RESPONSE_LEN, |b| {
         let msg = b.try_into().expect("push reserved exactly this many bytes");
-        session = Some(received.accept(last_init, index, msg)?);
+        session = Some(received.accept(psk, last_init, index, msg)?);
         keys.stamp(b, None);
         Ok::<_, HandshakeError>(HANDSHAKE_RESPONSE_LEN)
     })?;
@@ -1398,6 +1420,7 @@ mod tests {
             let mut a = Device::new(ka.private, 1420);
             a.add_peer(PeerConfig {
                 public_key: kb.public,
+                preshared_key: None,
                 endpoint: Some(B),
                 allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
                 persistent_keepalive,
@@ -1418,6 +1441,7 @@ mod tests {
             let mut b = Device::new(private, 1420);
             b.add_peer(PeerConfig {
                 public_key: a_public,
+                preshared_key: None,
                 endpoint: None,
                 allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
                 persistent_keepalive: None,
@@ -1644,6 +1668,7 @@ mod tests {
         let mut c = Device::new(stranger.private, 1420);
         c.add_peer(PeerConfig {
             public_key: b_public,
+            preshared_key: None,
             endpoint: Some(B),
             allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
             persistent_keepalive: None,
@@ -2095,6 +2120,7 @@ mod tests {
     fn b_at_a(net: &Net) -> PeerConfig {
         PeerConfig {
             public_key: net.b_private.public_key(),
+            preshared_key: None,
             endpoint: Some(B),
             allowed_ips: vec!["10.0.0.2/32".parse().unwrap()],
             persistent_keepalive: None,
@@ -2104,6 +2130,7 @@ mod tests {
     fn other_peer() -> PeerConfig {
         PeerConfig {
             public_key: KeyPair::generate().unwrap().public,
+            preshared_key: None,
             endpoint: Some("192.0.2.3:3000".parse().unwrap()),
             allowed_ips: vec!["10.0.0.3/32".parse().unwrap()],
             persistent_keepalive: None,
@@ -2213,5 +2240,43 @@ mod tests {
         assert_eq!(net.a.endpoints().collect::<Vec<_>>(), vec![moved]);
         assert!(!net.a.set_peer_endpoint(&b_key, moved));
         assert!(!net.a.take_endpoints_changed());
+    }
+
+    #[test]
+    fn reload_with_changed_psk_drops_old_session() {
+        let mut net = Net::new();
+        net.send_a(&to_b(1));
+        assert!(net.a.peers[0].current.is_some());
+
+        // Same PSK (None) preserves the live session.
+        net.a.set_peers(vec![b_at_a(&net)]);
+        assert!(net.a.peers[0].current.is_some());
+
+        // New PSK drops old sessions immediately so a fresh handshake uses it.
+        let psk = PresharedKey::generate().unwrap();
+        let mut updated = b_at_a(&net);
+        updated.preshared_key = Some(psk.clone());
+        net.a.set_peers(vec![updated]);
+        assert!(net.a.peers[0].current.is_none());
+
+        // Until B has the matching PSK, traffic can't re-establish.
+        let (to_b_pkts, _) = net.send_a(&to_b(2));
+        assert!(to_b_pkts.is_empty());
+
+        // Once B gets the same PSK, handshake and traffic succeed.
+        let a_at_b = PeerConfig {
+            public_key: net.b.peers[0].public_key.clone(),
+            preshared_key: Some(psk),
+            endpoint: None,
+            allowed_ips: vec!["10.0.0.1/32".parse().unwrap()],
+            persistent_keepalive: None,
+        };
+        net.b.set_peers(vec![a_at_b]);
+        net.now += REKEY_TIMEOUT;
+        let mut out = Outbox::new();
+        net.a.tick(net.now, &mut out);
+        net.pump(A, out);
+        let (_, delivered) = net.send_a(&to_b(3));
+        assert_eq!(delivered, vec![to_b(3)]);
     }
 }

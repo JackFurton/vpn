@@ -253,14 +253,14 @@ mod tests {
         let (i, r) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
         let mut init = [0; HANDSHAKE_INIT_LEN];
         let initiator =
-            Initiator::start(&i.private, &r.public, 1, Tai64N::now(), &mut init).unwrap();
+            Initiator::start(&i.private, &r.public, None, 1, Tai64N::now(), &mut init).unwrap();
         let Ok(Message::HandshakeInit(m)) = Message::parse(&init) else {
             unreachable!()
         };
         let mut resp = [0; HANDSHAKE_RESPONSE_LEN];
         let responder = read_init(&r.private, &m)
             .unwrap()
-            .accept(None, 2, &mut resp)
+            .accept(None, None, 2, &mut resp)
             .unwrap();
         let Ok(Message::HandshakeResponse(m)) = Message::parse(&resp) else {
             unreachable!()

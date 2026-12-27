@@ -25,6 +25,7 @@ fuzz_target!(|events: Vec<Event>| {
     let mut device = Device::new(ours, 1420);
     device.add_peer(PeerConfig {
         public_key: theirs,
+        preshared_key: None,
         endpoint: Some(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 51820))),
         allowed_ips: vec!["10.0.0.0/24".parse().unwrap(), "fd00::/64".parse().unwrap()],
         persistent_keepalive: Some(Duration::from_secs(25)),

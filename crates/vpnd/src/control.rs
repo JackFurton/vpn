@@ -75,6 +75,8 @@ pub struct PeerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub public_key: String,
+    #[serde(default)]
+    pub has_preshared_key: bool,
     pub endpoint: Option<SocketAddr>,
     pub allowed_ips: Vec<IpNet>,
     pub persistent_keepalive: Option<u16>,
@@ -90,6 +92,7 @@ pub struct PeerStatus {
 struct PeerMeta {
     public_key: PublicKey,
     name: Option<String>,
+    has_preshared_key: bool,
     allowed_ips: Vec<IpNet>,
     persistent_keepalive: Option<u16>,
 }
@@ -120,6 +123,7 @@ impl ConfigSnapshot {
                 .map(|p| PeerMeta {
                     public_key: p.public_key.clone(),
                     name: p.name.clone(),
+                    has_preshared_key: p.preshared_key.is_some(),
                     allowed_ips: p.allowed_ips.clone(),
                     persistent_keepalive: p.persistent_keepalive,
                 })
@@ -142,6 +146,7 @@ impl ConfigSnapshot {
                 PeerStatus {
                     name: configured.and_then(|m| m.name.clone()),
                     public_key: p.public_key.to_base64(),
+                    has_preshared_key: configured.is_some_and(|m| m.has_preshared_key),
                     endpoint: p.endpoint,
                     allowed_ips: configured.map_or_else(Vec::new, |m| m.allowed_ips.clone()),
                     persistent_keepalive: configured.and_then(|m| m.persistent_keepalive),
@@ -483,6 +488,9 @@ pub fn format_status_with_rates(
             None => {
                 let _ = writeln!(out, "peer: {}", peer.public_key);
             }
+        }
+        if peer.has_preshared_key {
+            let _ = writeln!(out, "  preshared key: (hidden)");
         }
         if let Some(ep) = peer.endpoint {
             let _ = writeln!(out, "  endpoint: {ep}");

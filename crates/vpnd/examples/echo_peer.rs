@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut device = Device::new(private.parse::<PrivateKey>()?, 1420);
     device.add_peer(PeerConfig {
         public_key: peer.parse::<PublicKey>()?,
+        preshared_key: None,
         endpoint: None,
         // The peer may ping any address through us (full tunnel tests).
         allowed_ips: vec![allowed.parse()?],
