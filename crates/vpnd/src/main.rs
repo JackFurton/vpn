@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use vpn_proto::ip::IpHeader;
 
-use vpn_proto::keys::{KeyPair, PrivateKey, PublicKey};
+use vpn_proto::keys::{KeyPair, PresharedKey, PrivateKey, PublicKey};
 use vpnd::config::{Config, DEFAULT_MTU, Endpoint};
 use vpnd::daemon;
 use vpnd::tun::Tun;
@@ -35,6 +35,8 @@ enum Command {
     Keygen,
     /// Read a private key on stdin and print its public key
     Pubkey,
+    /// Generate a random 32-byte pre-shared key (base64)
+    Pskgen,
     /// Generate a new server config with mode 0600
     Init {
         /// Output config file path.
@@ -162,6 +164,9 @@ enum PeerCommand {
         /// Write a ready-to-use 0600 client config to this path.
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Generate a random pre-shared key for this peer (written to both configs).
+        #[arg(long)]
+        psk: bool,
         /// Overwrite --out if it already exists.
         #[arg(long)]
         force: bool,
@@ -221,6 +226,10 @@ async fn main() -> Result<()> {
             let private: PrivateKey = line.parse().context("parsing private key")?;
             println!("{}", private.public_key().to_base64());
         }
+        Command::Pskgen => {
+            let psk = PresharedKey::generate()?;
+            println!("{}", psk.to_base64());
+        }
         Command::Init {
             output,
             addresses,
@@ -253,6 +262,7 @@ async fn main() -> Result<()> {
                 keepalive,
                 full_tunnel,
                 out,
+                psk,
                 force,
                 reload,
                 interface,
@@ -269,6 +279,7 @@ async fn main() -> Result<()> {
                     keepalive,
                     full_tunnel,
                     out,
+                    psk,
                     force,
                 })?;
                 match res.name {
@@ -284,6 +295,8 @@ async fn main() -> Result<()> {
                 println!("allowed ips: {ips}");
                 if let Some(client_path) = res.client_config {
                     println!("wrote client config {}", client_path.display());
+                } else if let Some(psk) = res.preshared_key {
+                    println!("preshared key: {}", psk.to_base64());
                 }
                 if let Some(path) = control_path {
                     for note in vpnd::control::reload(&path, &res.updated_server_text).await? {

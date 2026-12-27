@@ -12,7 +12,7 @@ use snow::params::NoiseParams;
 use snow::{Builder, HandshakeState};
 
 use crate::NOISE_PARAMS;
-use crate::keys::{KEY_LEN, PrivateKey, PublicKey};
+use crate::keys::{KEY_LEN, PresharedKey, PrivateKey, PublicKey};
 use crate::session::{Keys, Role, Session};
 use crate::wire::{
     HANDSHAKE_INIT_LEN, HANDSHAKE_INIT_NOISE_LEN, HANDSHAKE_RESPONSE_LEN,
@@ -20,9 +20,13 @@ use crate::wire::{
 };
 use zeroize::Zeroizing;
 
-const PROLOGUE: &[u8] = b"JackFurton/vpn v1";
+const PROLOGUE: &[u8] = b"JackFurton/vpn v2";
 const TIMESTAMP_LEN: usize = 12;
 const NO_MAC: [u8; MAC_LEN] = [0; MAC_LEN];
+/// Token position of `psk` in `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` (mixed
+/// at the end of message 2, after the responder knows who is initiating).
+const PSK_LOCATION: u8 = 2;
+const ZERO_PSK: [u8; KEY_LEN] = [0; KEY_LEN];
 
 static PARAMS: LazyLock<NoiseParams> = LazyLock::new(|| {
     NOISE_PARAMS
@@ -109,15 +113,18 @@ pub struct Initiator {
 impl Initiator {
     /// Starts a handshake with `peer` and writes the initiation into `out`.
     /// `sender_index` must be random and unused by our other live sessions.
+    /// When `psk` is `None`, an all-zero PSK is used (matching WireGuard).
     pub fn start(
         local: &PrivateKey,
         peer: &PublicKey,
+        psk: Option<&PresharedKey>,
         sender_index: u32,
         now: Tai64N,
         out: &mut [u8; HANDSHAKE_INIT_LEN],
     ) -> Result<Self, HandshakeError> {
         let mut state = builder(local)?
             .remote_public_key(peer.as_bytes())?
+            .psk(PSK_LOCATION, psk.map_or(&ZERO_PSK, PresharedKey::as_bytes))?
             .build_initiator()?;
         let mut noise = [0; HANDSHAKE_INIT_NOISE_LEN];
         let n = state.write_message(&now.0, &mut noise)?;
@@ -205,8 +212,10 @@ impl InitReceived {
     /// Writes the response into `out`. `last_accepted` is the timestamp of
     /// the last initiation accepted from this peer; anything not strictly
     /// newer is a replay. Store `timestamp()` as the new value on success.
+    /// When `psk` is `None`, an all-zero PSK is used (matching WireGuard).
     pub fn accept(
         mut self,
+        psk: Option<&PresharedKey>,
         last_accepted: Option<Tai64N>,
         sender_index: u32,
         out: &mut [u8; HANDSHAKE_RESPONSE_LEN],
@@ -214,6 +223,10 @@ impl InitReceived {
         if last_accepted.is_some_and(|last| self.timestamp <= last) {
             return Err(HandshakeError::StaleTimestamp);
         }
+        self.state.set_psk(
+            usize::from(PSK_LOCATION),
+            psk.map_or(&ZERO_PSK[..], |k| k.as_bytes()),
+        )?;
         let mut noise = [0; HANDSHAKE_RESPONSE_NOISE_LEN];
         let n = self.state.write_message(&[], &mut noise)?;
         debug_assert_eq!(n, HANDSHAKE_RESPONSE_NOISE_LEN);
@@ -269,8 +282,17 @@ mod tests {
         }
 
         fn init(&self, now: Tai64N) -> (Initiator, [u8; HANDSHAKE_INIT_LEN]) {
+            self.init_with_psk(None, now)
+        }
+
+        fn init_with_psk(
+            &self,
+            psk: Option<&PresharedKey>,
+            now: Tai64N,
+        ) -> (Initiator, [u8; HANDSHAKE_INIT_LEN]) {
             let mut buf = [0; HANDSHAKE_INIT_LEN];
-            let i = Initiator::start(&self.i.private, &self.r.public, 11, now, &mut buf).unwrap();
+            let i =
+                Initiator::start(&self.i.private, &self.r.public, psk, 11, now, &mut buf).unwrap();
             (i, buf)
         }
     }
@@ -297,7 +319,7 @@ mod tests {
         let received = read_init(&p.r.private, &parse_init(&init)).unwrap();
         assert_eq!(received.peer(), &p.i.public);
         let mut resp = [0; HANDSHAKE_RESPONSE_LEN];
-        let r_session = received.accept(None, 22, &mut resp).unwrap();
+        let r_session = received.accept(None, None, 22, &mut resp).unwrap();
         let i_session = initiator.finish(&parse_response(&resp)).unwrap();
 
         assert_eq!((i_session.local_index, i_session.remote_index), (11, 22));
@@ -327,13 +349,13 @@ mod tests {
         for last in [t, Tai64N::from_unix(1_700_000_000, 501)] {
             let received = read_init(&p.r.private, &parse_init(&init)).unwrap();
             assert!(matches!(
-                received.accept(Some(last), 22, &mut resp),
+                received.accept(None, Some(last), 22, &mut resp),
                 Err(HandshakeError::StaleTimestamp)
             ));
         }
         let received = read_init(&p.r.private, &parse_init(&init)).unwrap();
         let older = Tai64N::from_unix(1_699_999_999, 999_999_999);
-        assert!(received.accept(Some(older), 22, &mut resp).is_ok());
+        assert!(received.accept(None, Some(older), 22, &mut resp).is_ok());
     }
 
     #[test]
@@ -346,7 +368,7 @@ mod tests {
 
         let received = read_init(&p.r.private, &parse_init(&good)).unwrap();
         let mut resp = [0; HANDSHAKE_RESPONSE_LEN];
-        received.accept(None, 22, &mut resp).unwrap();
+        received.accept(None, None, 22, &mut resp).unwrap();
         resp[20] ^= 1;
         assert!(matches!(
             initiator.finish(&parse_response(&resp)),
@@ -360,7 +382,7 @@ mod tests {
         let (initiator, init) = p.init(Tai64N::now());
         let received = read_init(&p.r.private, &parse_init(&init)).unwrap();
         let mut resp = [0; HANDSHAKE_RESPONSE_LEN];
-        received.accept(None, 22, &mut resp).unwrap();
+        received.accept(None, None, 22, &mut resp).unwrap();
         resp[8..12].copy_from_slice(&99u32.to_le_bytes());
         assert!(matches!(
             initiator.finish(&parse_response(&resp)),
@@ -379,18 +401,68 @@ mod tests {
         assert!(Tai64N::from_unix(100, 1) > Tai64N::from_unix(100, 0));
     }
 
+    #[test]
+    fn psk_must_match_and_none_matches_zero() {
+        let p = Pair::new();
+        let psk = PresharedKey::generate().unwrap();
+        let other = PresharedKey::generate().unwrap();
+
+        // Matching non-zero PSK succeeds.
+        let (initiator, init) = p.init_with_psk(Some(&psk), Tai64N::now());
+        let received = read_init(&p.r.private, &parse_init(&init)).unwrap();
+        let mut resp = [0; HANDSHAKE_RESPONSE_LEN];
+        let mut r_session = received.accept(Some(&psk), None, 22, &mut resp).unwrap();
+        let mut i_session = initiator.finish(&parse_response(&resp)).unwrap();
+        round_trip(&mut i_session, &mut r_session);
+
+        // Mismatched PSK fails authentication of response.
+        let (initiator, init) = p.init_with_psk(Some(&psk), Tai64N::now());
+        let received = read_init(&p.r.private, &parse_init(&init)).unwrap();
+        received.accept(Some(&other), None, 22, &mut resp).unwrap();
+        assert!(matches!(
+            initiator.finish(&parse_response(&resp)),
+            Err(HandshakeError::Noise(_))
+        ));
+
+        // One side set, other side unset fails.
+        let (initiator, init) = p.init_with_psk(Some(&psk), Tai64N::now());
+        let received = read_init(&p.r.private, &parse_init(&init)).unwrap();
+        received.accept(None, None, 22, &mut resp).unwrap();
+        assert!(matches!(
+            initiator.finish(&parse_response(&resp)),
+            Err(HandshakeError::Noise(_))
+        ));
+
+        // None matches explicit all-zero PSK.
+        let (initiator, init) = p.init_with_psk(None, Tai64N::now());
+        let received = read_init(&p.r.private, &parse_init(&init)).unwrap();
+        let mut r_session = received
+            .accept(Some(&PresharedKey::ZERO), None, 22, &mut resp)
+            .unwrap();
+        let mut i_session = initiator.finish(&parse_response(&resp)).unwrap();
+        round_trip(&mut i_session, &mut r_session);
+    }
+
     // Our transport must stay byte-compatible with snow's, which is what the
     // wire format in docs/protocol.md was specified against.
     #[test]
     fn transport_matches_snow_on_the_wire() {
         let p = Pair::new();
+        let psk = PresharedKey::generate().unwrap();
         let mut i = builder(&p.i.private)
             .unwrap()
             .remote_public_key(p.r.public.as_bytes())
             .unwrap()
+            .psk(PSK_LOCATION, psk.as_bytes())
+            .unwrap()
             .build_initiator()
             .unwrap();
-        let mut r = builder(&p.r.private).unwrap().build_responder().unwrap();
+        let mut r = builder(&p.r.private)
+            .unwrap()
+            .psk(PSK_LOCATION, psk.as_bytes())
+            .unwrap()
+            .build_responder()
+            .unwrap();
         let (mut m1, mut m2, mut scratch) = ([0u8; 256], [0u8; 256], [0u8; 256]);
         let n = i.write_message(&[0; 12], &mut m1).unwrap();
         r.read_message(&m1[..n], &mut scratch).unwrap();

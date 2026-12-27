@@ -213,6 +213,7 @@ mod tests {
         let mut d = Device::new(KeyPair::generate().unwrap().private, 1420);
         d.add_peer(PeerConfig {
             public_key: peer.clone(),
+            preshared_key: None,
             endpoint: None,
             allowed_ips: vec![],
             persistent_keepalive: None,
