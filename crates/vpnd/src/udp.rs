@@ -76,6 +76,14 @@ impl Udp {
     pub fn bind(port: u16, mark: Option<u32>) -> io::Result<Self> {
         match bind_dual_stack(port, mark) {
             Ok(socket) => Ok(Self::new(socket, true)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Err(e)
+            }
             Err(e) => {
                 tracing::warn!(%e, "IPv6 unavailable, listening on IPv4 only");
                 let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -293,13 +301,21 @@ fn set_buffer_sizes(socket: &UdpSocket) {
             return;
         }
     }
-    // Linux caps this at the sysctl maximums; macOS refuses past kern.ipc.maxsockbuf.
+    // Linux caps this at the sysctl maximums; macOS refuses past kern.ipc.maxsockbuf,
+    // so step down until one fits rather than leaving tiny defaults.
     let socket = socket2::SockRef::from(socket);
-    let sized = socket
-        .set_recv_buffer_size(SOCKET_BUFFER)
-        .and_then(|()| socket.set_send_buffer_size(SOCKET_BUFFER));
-    if let Err(e) = sized {
-        tracing::debug!(%e, "keeping default UDP socket buffers");
+    const CANDIDATES: [usize; 4] = [SOCKET_BUFFER, 4 << 20, 2 << 20, 1 << 20];
+    if !CANDIDATES
+        .iter()
+        .any(|&sz| socket.set_recv_buffer_size(sz).is_ok())
+    {
+        tracing::debug!("keeping default UDP recv socket buffer");
+    }
+    if !CANDIDATES
+        .iter()
+        .any(|&sz| socket.set_send_buffer_size(sz).is_ok())
+    {
+        tracing::debug!("keeping default UDP send socket buffer");
     }
 }
 
@@ -347,6 +363,14 @@ mod tests {
         let v6: SocketAddr = "[2001:db8::1]:51820".parse().unwrap();
         assert_eq!(map(v6), v6);
         assert_eq!(unmap(v6), v6);
+    }
+
+    #[tokio::test]
+    async fn bind_propagates_addr_in_use() {
+        let first = Udp::bind(0, None).unwrap();
+        let port = first.local_addr().unwrap().port();
+        let err = Udp::bind(port, None).err().expect("port is already bound");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
     }
 
     #[tokio::test]

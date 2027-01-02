@@ -20,7 +20,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use qrcode::QrCode;
 use qrcode::render::unicode;
 use serde::Deserialize;
-use vpn_proto::keys::{KeyPair, PresharedKey, PublicKey};
+use vpn_proto::keys::{KeyPair, PresharedKey, PrivateKey, PublicKey};
 use zeroize::Zeroizing;
 
 use crate::config::{Config, Endpoint};
@@ -58,6 +58,8 @@ pub struct PeerAddOptions {
 pub struct PeerAddResult {
     pub name: Option<String>,
     pub public_key: String,
+    /// Generated private key when neither `--public-key` nor `--out` was given.
+    pub private_key: Option<PrivateKey>,
     pub preshared_key: Option<PresharedKey>,
     pub allowed_ips: Vec<IpNet>,
     pub client_config: Option<PathBuf>,
@@ -174,7 +176,7 @@ pub fn peer_add(opts: PeerAddOptions) -> Result<PeerAddResult> {
 
     Config::parse(&updated_server).context("validating updated server config")?;
 
-    let client_config = if let Some(out_path) = opts.out {
+    let (client_config, private_key) = if let Some(out_path) = opts.out {
         let kp = client_keypair.expect("checked above");
         let client_addrs = client_addresses(&server, &allowed_ips);
         let client_allowed = client_allowed_ips(&server, opts.full_tunnel);
@@ -207,15 +209,16 @@ pub fn peer_add(opts: PeerAddOptions) -> Result<PeerAddResult> {
 
         Config::parse(&client_text).context("validating generated client config")?;
         write_secret_file(&out_path, &client_text, opts.force)?;
-        Some(out_path)
+        (Some(out_path), None)
     } else {
-        None
+        (None, client_keypair.map(|kp| kp.private))
     };
 
     write_secret_file(&opts.server_config, &updated_server, true)?;
     Ok(PeerAddResult {
         name: opts.name,
         public_key: client_pub.to_base64(),
+        private_key,
         preshared_key,
         allowed_ips,
         client_config,
@@ -298,12 +301,17 @@ pub fn next_free_host(config: &Config) -> Result<IpNet> {
         .first()
         .context("server config has no interface addresses")?;
 
-    let mut used: HashSet<IpAddr> = config.interface.addresses.iter().map(IpNet::addr).collect();
-    for peer in &config.peers {
-        for net in &peer.allowed_ips {
-            used.insert(net.addr());
-        }
-    }
+    let used_hosts: HashSet<IpAddr> = config.interface.addresses.iter().map(IpNet::addr).collect();
+    let subnet_prefix = subnet.prefix_len();
+    let used_nets: Vec<IpNet> = config
+        .peers
+        .iter()
+        .flat_map(|p| &p.allowed_ips)
+        .copied()
+        .filter(|n| n.prefix_len() >= subnet_prefix)
+        .collect();
+    let is_used =
+        |ip: IpAddr| used_hosts.contains(&ip) || used_nets.iter().any(|n| n.contains(&ip));
 
     match subnet {
         IpNet::V4(v4) => {
@@ -314,7 +322,7 @@ pub fn next_free_host(config: &Config) -> Result<IpNet> {
             let bcast = u32::from(v4.broadcast());
             for raw in (net + 1)..bcast {
                 let ip = Ipv4Addr::from(raw);
-                if !used.contains(&IpAddr::V4(ip)) {
+                if !is_used(IpAddr::V4(ip)) {
                     return Ok(IpNet::V4(Ipv4Net::new(ip, 32).expect("valid /32")));
                 }
             }
@@ -328,7 +336,7 @@ pub fn next_free_host(config: &Config) -> Result<IpNet> {
             let max_offset = (1u128 << (128 - v6.prefix_len()).min(16)) - 1;
             for offset in 1..=max_offset {
                 let ip = Ipv6Addr::from(base + offset);
-                if !used.contains(&IpAddr::V6(ip)) {
+                if !is_used(IpAddr::V6(ip)) {
                     return Ok(IpNet::V6(Ipv6Net::new(ip, 128).expect("valid /128")));
                 }
             }
@@ -357,7 +365,15 @@ fn client_addresses(server: &Config, assigned: &[IpNet]) -> Vec<IpNet> {
 
 fn client_allowed_ips(server: &Config, full_tunnel: bool) -> Vec<IpNet> {
     if full_tunnel {
-        let mut routes = vec!["0.0.0.0/0".parse().expect("valid CIDR")];
+        let mut routes = Vec::new();
+        if server
+            .interface
+            .addresses
+            .iter()
+            .any(|a| a.addr().is_ipv4())
+        {
+            routes.push("0.0.0.0/0".parse().expect("valid CIDR"));
+        }
         if server
             .interface
             .addresses
@@ -420,7 +436,7 @@ fn split_blocks(text: &str) -> Vec<(bool, String)> {
 fn block_matches_peer(block: &str, public_key: &str) -> bool {
     let body = block.split_once('\n').map_or("", |(_, rest)| rest);
     toml::from_str::<PeerHeaderOnly>(body)
-        .is_ok_and(|parsed| parsed.public_key.as_deref() == Some(public_key))
+        .is_ok_and(|parsed| parsed.public_key.as_deref().map(str::trim) == Some(public_key))
 }
 
 /// Removes the `[[peer]]` block matching `public_key`, preserving comments and
@@ -643,6 +659,21 @@ mod tests {
         assert_eq!(
             next_free_host(&cfg6).unwrap(),
             "fd08::2/128".parse::<IpNet>().unwrap()
+        );
+        assert_eq!(
+            client_allowed_ips(&cfg6, true),
+            vec!["::/0".parse::<IpNet>().unwrap()]
+        );
+
+        // Skips addresses covered by an existing peer's routed subnet.
+        let cfg_sub = Config::parse(&format!(
+            "[interface]\nprivate_key = \"{}\"\naddresses = [\"10.8.0.1/24\"]\n\n[[peer]]\npublic_key = \"{p1}\"\nallowed_ips = [\"10.8.0.0/29\"]\n",
+            kp.private.to_base64()
+        ))
+        .unwrap();
+        assert_eq!(
+            next_free_host(&cfg_sub).unwrap(),
+            "10.8.0.8/32".parse::<IpNet>().unwrap()
         );
     }
 

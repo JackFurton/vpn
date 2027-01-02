@@ -334,6 +334,41 @@ fn init_peer_add_and_peer_rm_end_to_end() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("10.8.0.3/32"));
 
+    let out = vpnd()
+        .args([
+            "peer",
+            "add",
+            "-c",
+            server.to_str().unwrap(),
+            "--name",
+            "tablet",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tablet_stdout = String::from_utf8_lossy(&out.stdout);
+    let priv_line = tablet_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("private key: "))
+        .expect("peer add without --out should print generated private key");
+    let tablet_priv: vpn_proto::keys::PrivateKey = priv_line.parse().unwrap();
+    assert!(
+        tablet_stdout.contains(&tablet_priv.public_key().to_base64()),
+        "{tablet_stdout}"
+    );
+    assert!(
+        vpnd()
+            .args(["peer", "rm", "-c", server.to_str().unwrap(), "tablet"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
     // 4. vpnd check surfaces both peer names.
     let check = vpnd().args(["check", "-c"]).arg(&server).output().unwrap();
     assert!(

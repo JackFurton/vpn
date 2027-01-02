@@ -64,8 +64,14 @@ pub(crate) fn scutil_script(key: &str, servers: &[IpAddr], domains: &[String]) -
 
 impl Applied {
     pub fn remove(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Applied {
+    fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        if let Some(key) = self.key {
+        if let Some(key) = self.key.take() {
             let _ = scutil(&format!("remove {key}\n"));
         }
     }

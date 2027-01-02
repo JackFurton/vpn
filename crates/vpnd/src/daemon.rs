@@ -65,7 +65,7 @@ pub async fn up(
         "tunnel up"
     );
     let (names_tx, names_rx) = tokio::sync::watch::channel(peer_names(&config.peers));
-    let metrics = match iface.metrics {
+    let (metrics, metrics_task) = match iface.metrics {
         Some(addr) => {
             if !addr.ip().is_loopback() {
                 tracing::warn!(%addr, "metrics are not on loopback; they expose peer keys and endpoints");
@@ -74,11 +74,14 @@ pub async fn up(
                 .await
                 .with_context(|| format!("binding metrics on {addr}"))?;
             let (tx, rx) = tokio::sync::watch::channel(String::new());
-            tokio::spawn(crate::metrics::serve(listener, rx));
+            let task = tokio::spawn(crate::metrics::serve(listener, rx));
             tracing::info!(%addr, "serving metrics at /metrics");
-            Some(crate::metrics::Publisher::new(tx, names_rx))
+            (
+                Some(crate::metrics::Publisher::new(tx, names_rx)),
+                Some(task),
+            )
         }
-        None => None,
+        None => (None, None),
     };
     // Everything privileged is open; nothing after this needs privilege.
     // Tearing the interface down on exit only needs the fd closed.
@@ -264,6 +267,9 @@ pub async fn up(
     .await;
     crate::systemd::notify_stopping();
     control_task.abort();
+    if let Some(task) = metrics_task {
+        task.abort();
+    }
     // Fails once vpnd has dropped to a user that can't write the socket's
     // directory. The next start replaces it.
     let _ = std::fs::remove_file(&control_path);
