@@ -139,13 +139,54 @@ mod macos {
         }
     }
 
+    /// Embeds the KAME interface scope id into bytes 2..4 of a link-local IPv6
+    /// gateway, matching what macOS `route(8)` sends over PF_ROUTE.
+    /// `route_manager` strips those bytes on read and copies `Ipv6Addr::octets`
+    /// verbatim with `sin6_scope_id = 0` on write, so without this XNU rejects
+    /// link-local IPv6 gateways (issue #72).
+    fn scoped_gateway(gw: IpAddr, via: &Route) -> Option<IpAddr> {
+        let IpAddr::V6(v6) = gw else {
+            return Some(gw);
+        };
+        if !v6.is_unicast_link_local() {
+            return Some(IpAddr::V6(v6));
+        }
+        let segs = v6.segments();
+        if segs[1] != 0 {
+            return Some(IpAddr::V6(v6));
+        }
+        let idx = via.if_index()?;
+        let scope = u16::try_from(idx).ok().filter(|&s| s != 0)?;
+        Some(IpAddr::V6(Ipv6Addr::new(
+            segs[0], scope, segs[2], segs[3], segs[4], segs[5], segs[6], segs[7],
+        )))
+    }
+
     fn host_route(ep: IpAddr, via: &Route) -> Option<Route> {
         let host = Route::new(ep, if ep.is_ipv4() { 32 } else { 128 });
         match (via.gateway(), via.if_name()) {
-            (Some(gw), _) if !gw.is_unspecified() => Some(host.with_gateway(gw)),
+            (Some(gw), _) if !gw.is_unspecified() => {
+                let gw = scoped_gateway(gw, via)?;
+                Some(host.with_gateway(gw))
+            }
             (_, Some(name)) => Some(host.with_if_name(name.clone())),
             _ => None,
         }
+    }
+
+    /// Longest-prefix match among non-interface-scoped routes.
+    /// `RouteManager::find_route` includes `RTF_IFSCOPE` routes (such as
+    /// `default fe80::%utun0 UGcIg`), which macOS only uses for sockets bound
+    /// to that interface and never for `vpnd`'s unbound UDP socket.
+    fn pick_global_route(mut routes: Vec<Route>, dest: &IpAddr) -> Option<Route> {
+        routes.sort_by(|a, b| b.cmp(a));
+        routes
+            .into_iter()
+            .find(|r| !r.if_scope() && r.contains(dest))
+    }
+
+    fn find_global_route(rm: &mut RouteManager, dest: &IpAddr) -> std::io::Result<Option<Route>> {
+        Ok(pick_global_route(rm.list()?, dest))
     }
 
     impl State {
@@ -153,7 +194,7 @@ mod macos {
         /// it. Before the tunnel routes exist, that's anything not already
         /// on a host route; after, anything whose lookup lands on the tunnel.
         fn pin(&mut self, rm: &mut RouteManager, ep: IpAddr, tunnel_up: bool) {
-            let current = match rm.find_route(&ep) {
+            let current = match find_global_route(rm, &ep) {
                 Ok(Some(r)) => r,
                 Ok(None) => return tracing::warn!(%ep, "no route to endpoint"),
                 Err(e) => return tracing::warn!(%ep, %e, "looking up route to endpoint"),
@@ -178,7 +219,7 @@ mod macos {
             };
             match rm.add(&route) {
                 Ok(()) => {
-                    tracing::info!(%ep, gateway = ?route.gateway(), interface = ?route.if_name(), "endpoint route added");
+                    tracing::info!(%ep, gateway = ?via.gateway(), interface = ?via.if_name(), "endpoint route added");
                     self.pinned.insert(ep, route);
                 }
                 Err(e) => tracing::warn!(%ep, %e, "couldn't add endpoint route"),
@@ -251,7 +292,7 @@ mod macos {
                 IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             ] {
-                if let Ok(Some(d)) = rm.find_route(&any)
+                if let Ok(Some(d)) = find_global_route(&mut rm, &any)
                     && d.prefix() == 0
                 {
                     state.underlay.push(d);
@@ -295,6 +336,120 @@ mod macos {
             }
         }
         Ok(Installed { macos: state })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn host_route_embeds_kame_scope_for_link_local_v6_gateway() {
+            let ep: IpAddr = "2001:db8::1".parse().unwrap();
+            let gw: IpAddr = "fe80::86a3:29ff:fe46:9eb3".parse().unwrap();
+            let via = Route::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                .with_gateway(gw)
+                .with_if_index(14);
+            let pinned = host_route(ep, &via).expect("builds scoped host route");
+            assert_eq!(pinned.destination(), ep);
+            assert_eq!(pinned.prefix(), 128);
+            assert_eq!(
+                pinned.gateway(),
+                Some("fe80:e::86a3:29ff:fe46:9eb3".parse().unwrap())
+            );
+            assert!(!pinned.if_scope());
+
+            // Global IPv6 gateways must not be modified.
+            let global_gw: IpAddr = "2001:db8::ffff".parse().unwrap();
+            let via_global = Route::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                .with_gateway(global_gw)
+                .with_if_index(14);
+            assert_eq!(
+                host_route(ep, &via_global).unwrap().gateway(),
+                Some(global_gw)
+            );
+
+            // Link-local gateway with no interface cannot be scoped.
+            let unscoped = Route::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).with_gateway(gw);
+            assert!(host_route(ep, &unscoped).is_none());
+
+            // IPv4 gateways pass through unchanged.
+            let ep4: IpAddr = "198.51.100.1".parse().unwrap();
+            let gw4: IpAddr = "192.0.2.1".parse().unwrap();
+            let via4 = Route::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+                .with_gateway(gw4)
+                .with_if_index(14);
+            let pinned4 = host_route(ep4, &via4).unwrap();
+            assert_eq!(pinned4.prefix(), 32);
+            assert_eq!(pinned4.gateway(), Some(gw4));
+        }
+
+        #[test]
+        fn pick_global_route_skips_ifscope_routes() {
+            let scoped_specific = Route::new("2001:db8::".parse().unwrap(), 64)
+                .with_gateway("fe80::1".parse().unwrap())
+                .with_if_index(5)
+                .with_if_scope(true);
+            let scoped_default = Route::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                .with_gateway("fe80::".parse().unwrap())
+                .with_if_index(5)
+                .with_if_scope(true);
+            let global_default = Route::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                .with_gateway("fe80::86a3:29ff:fe46:9eb3".parse().unwrap())
+                .with_if_index(14);
+
+            let ep: IpAddr = "2001:db8::42".parse().unwrap();
+            let picked =
+                pick_global_route(vec![scoped_specific, scoped_default, global_default], &ep)
+                    .expect("finds global default");
+            assert_eq!(picked.if_index(), Some(14));
+            assert!(!picked.if_scope());
+        }
+
+        /// Verifies adding and deleting an IPv6 host route through a real
+        /// link-local default gateway on macOS. Needs root and IPv6:
+        /// `sudo cargo test -p vpnd pins_ipv6_host_route_via_link_local_gateway -- --ignored`
+        #[test]
+        #[ignore]
+        fn pins_ipv6_host_route_via_link_local_gateway() {
+            let mut rm = RouteManager::new().unwrap();
+            let via = find_global_route(&mut rm, &IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+                .unwrap()
+                .expect("an IPv6 global default route");
+            let Some(IpAddr::V6(gw)) = via.gateway() else {
+                panic!("expected IPv6 gateway, got {via}");
+            };
+            assert!(
+                gw.is_unicast_link_local(),
+                "expected link-local IPv6 gateway, got {gw}"
+            );
+
+            let probe: IpAddr = "2001:db8::72".parse().unwrap();
+            let route = host_route(probe, &via).expect("builds scoped host route");
+            rm.add(&route).expect("adding scoped IPv6 host route");
+            struct Guard(Route);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    if let Ok(mut rm) = RouteManager::new() {
+                        let _ = rm.delete(&self.0);
+                    }
+                }
+            }
+            let guard = Guard(route);
+
+            let found = find_global_route(&mut rm, &probe)
+                .unwrap()
+                .expect("pinned host route present");
+            assert_eq!(found.destination(), probe);
+            assert_eq!(found.prefix(), 128);
+            assert_eq!(found.gateway(), Some(IpAddr::V6(gw)));
+            assert_eq!(found.if_index(), via.if_index());
+
+            let route = guard.0.clone();
+            std::mem::forget(guard);
+            rm.delete(&route).expect("deleting scoped IPv6 host route");
+            let after = find_global_route(&mut rm, &probe).unwrap();
+            assert!(after.is_none_or(|r| r.prefix() != 128));
+        }
     }
 }
 
