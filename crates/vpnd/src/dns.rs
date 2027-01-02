@@ -63,9 +63,7 @@ pub(crate) fn scutil_script(key: &str, servers: &[IpAddr], domains: &[String]) -
 }
 
 impl Applied {
-    pub fn remove(self) {
-        drop(self);
-    }
+    pub fn remove(self) {}
 }
 
 impl Drop for Applied {

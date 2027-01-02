@@ -90,9 +90,7 @@ pub use linux::apply;
 pub use macos::apply;
 
 impl Installed {
-    pub fn remove(self) {
-        drop(self);
-    }
+    pub fn remove(self) {}
 
     /// Called when peers move. On macOS with a default route, each endpoint
     /// needs a host route around the tunnel, or vpnd's packets to it loop
