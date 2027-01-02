@@ -149,6 +149,13 @@ impl Initiator {
     }
 
     pub fn finish(mut self, msg: &HandshakeResponse) -> Result<Session, HandshakeError> {
+        self.try_finish(msg)
+    }
+
+    /// Like `finish`, but keeps the `Initiator` intact if the response fails
+    /// to authenticate or targets another index, since `snow` restores its
+    /// handshake checkpoint on error.
+    pub fn try_finish(&mut self, msg: &HandshakeResponse) -> Result<Session, HandshakeError> {
         if msg.receiver_index != self.sender_index {
             return Err(HandshakeError::IndexMismatch {
                 expected: self.sender_index,

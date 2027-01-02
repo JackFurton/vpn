@@ -157,7 +157,8 @@ impl FromStr for ExpiresAt {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = s.trim();
         let bytes = s.as_bytes();
-        if bytes.len() < 20
+        if !s.is_ascii()
+            || bytes.len() < 20
             || bytes[4] != b'-'
             || bytes[7] != b'-'
             || bytes[13] != b':'
@@ -168,12 +169,18 @@ impl FromStr for ExpiresAt {
         if !matches!(bytes[10], b'T' | b't') {
             return Err("expected 'T' separator between date and time".into());
         }
-        let year: i64 = s[0..4].parse().map_err(|_| "invalid year")?;
-        let month: u32 = s[5..7].parse().map_err(|_| "invalid month")?;
-        let day: u32 = s[8..10].parse().map_err(|_| "invalid day")?;
-        let hour: u32 = s[11..13].parse().map_err(|_| "invalid hour")?;
-        let min: u32 = s[14..16].parse().map_err(|_| "invalid minute")?;
-        let sec: u32 = s[17..19].parse().map_err(|_| "invalid second")?;
+        let parse_digits = |slice: &str, name: &str| -> Result<u32, String> {
+            if !slice.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid {name}"));
+            }
+            slice.parse().map_err(|_| format!("invalid {name}"))
+        };
+        let year = i64::from(parse_digits(&s[0..4], "year")?);
+        let month = parse_digits(&s[5..7], "month")?;
+        let day = parse_digits(&s[8..10], "day")?;
+        let hour = parse_digits(&s[11..13], "hour")?;
+        let min = parse_digits(&s[14..16], "minute")?;
+        let sec = parse_digits(&s[17..19], "second")?;
 
         if !(1..=12).contains(&month) {
             return Err(format!("month {month} out of range 1..=12"));
@@ -202,8 +209,8 @@ impl FromStr for ExpiresAt {
             && rest.as_bytes()[3] == b':'
         {
             let sign = if rest.as_bytes()[0] == b'+' { 1 } else { -1 };
-            let oh: i64 = rest[1..3].parse().map_err(|_| "invalid offset hour")?;
-            let om: i64 = rest[4..6].parse().map_err(|_| "invalid offset minute")?;
+            let oh = i64::from(parse_digits(&rest[1..3], "offset hour")?);
+            let om = i64::from(parse_digits(&rest[4..6], "offset minute")?);
             if oh > 23 || om > 59 {
                 return Err("timezone offset out of range".into());
             }
@@ -217,7 +224,9 @@ impl FromStr for ExpiresAt {
             days * 86_400 + i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec)
                 - offset_secs;
         let at = if unix_secs >= 0 {
-            UNIX_EPOCH + Duration::from_secs(unix_secs as u64)
+            UNIX_EPOCH
+                .checked_add(Duration::from_secs(unix_secs as u64))
+                .ok_or("timestamp out of range")?
         } else {
             UNIX_EPOCH
                 .checked_sub(Duration::from_secs(unix_secs.unsigned_abs()))
@@ -917,6 +926,9 @@ mod tests {
         assert!("2024-02-29T12:00:00Z".parse::<ExpiresAt>().is_ok());
         assert!("2025-02-29T12:00:00Z".parse::<ExpiresAt>().is_err());
         assert!("not-a-date".parse::<ExpiresAt>().is_err());
+        assert!("2027-01-15T00:00:0\u{00e9}Z".parse::<ExpiresAt>().is_err());
+        assert!("2027-+1-+5T+0:+0:+0Z".parse::<ExpiresAt>().is_err());
+        assert!("-999-01-15T00:00:00Z".parse::<ExpiresAt>().is_err());
 
         let text = config(&format!(
             "[[peer]]\nname = \"guest\"\npublic_key = \"{}\"\nexpires_at = \"2000-01-01T00:00:00Z\"\n",

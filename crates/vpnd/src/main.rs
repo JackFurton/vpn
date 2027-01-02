@@ -337,8 +337,13 @@ async fn main() -> Result<()> {
                 println!("allowed ips: {ips}");
                 if let Some(client_path) = res.client_config {
                     println!("wrote client config {}", client_path.display());
-                } else if let Some(psk) = res.preshared_key {
-                    println!("preshared key: {}", psk.to_base64());
+                } else {
+                    if let Some(private_key) = res.private_key {
+                        println!("private key: {}", private_key.to_base64());
+                    }
+                    if let Some(psk) = res.preshared_key {
+                        println!("preshared key: {}", psk.to_base64());
+                    }
                 }
                 if let Some(path) = control_path {
                     for note in vpnd::control::reload(&path, &res.updated_server_text).await? {

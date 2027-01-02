@@ -90,10 +90,7 @@ pub use linux::apply;
 pub use macos::apply;
 
 impl Installed {
-    pub fn remove(self) {
-        #[cfg(target_os = "macos")]
-        self.macos.remove();
-    }
+    pub fn remove(self) {}
 
     /// Called when peers move. On macOS with a default route, each endpoint
     /// needs a host route around the tunnel, or vpnd's packets to it loop
@@ -121,14 +118,25 @@ mod macos {
         ifname: String,
         /// Tunnel routes, including the /1 pairs.
         routes: Vec<Route>,
-        /// Whether endpoints need pinning at all (a default route is ours).
-        pinning: bool,
+        /// Which address families have a tunnel default route and therefore
+        /// need pinned host routes for peer endpoints.
+        default_v4: bool,
+        default_v6: bool,
         /// The default routes from before the tunnel took over, which is
         /// where a pinned endpoint's route points once the tunnel is up and
         /// a lookup only finds the tunnel.
         underlay: Vec<Route>,
         /// Endpoint host routes we added.
         pinned: HashMap<IpAddr, Route>,
+    }
+
+    impl State {
+        fn needs_pin(&self, ep: IpAddr) -> bool {
+            match ep {
+                IpAddr::V4(_) => self.default_v4,
+                IpAddr::V6(_) => self.default_v6,
+            }
+        }
     }
 
     fn host_route(ep: IpAddr, via: &Route) -> Option<Route> {
@@ -178,7 +186,7 @@ mod macos {
         }
 
         pub fn update_endpoints(&mut self, endpoints: Vec<IpAddr>) {
-            if !self.pinning {
+            if !self.default_v4 && !self.default_v6 {
                 return;
             }
             let mut rm = match RouteManager::new() {
@@ -186,12 +194,17 @@ mod macos {
                 Err(e) => return tracing::warn!(%e, "opening routing socket"),
             };
             for ep in &endpoints {
-                if !self.pinned.contains_key(ep) {
+                if self.needs_pin(*ep) && !self.pinned.contains_key(ep) {
                     self.pin(&mut rm, *ep, true);
                 }
             }
+            let (default_v4, default_v6) = (self.default_v4, self.default_v6);
             self.pinned.retain(|ep, route| {
-                if endpoints.contains(ep) {
+                let family_pinned = match ep {
+                    IpAddr::V4(_) => default_v4,
+                    IpAddr::V6(_) => default_v6,
+                };
+                if endpoints.contains(ep) && family_pinned {
                     return true;
                 }
                 match rm.delete(route) {
@@ -201,14 +214,22 @@ mod macos {
                 false
             });
         }
+    }
 
-        pub fn remove(self) {
+    impl Drop for State {
+        fn drop(&mut self) {
+            if self.pinned.is_empty() && self.routes.is_empty() {
+                return;
+            }
             let Ok(mut rm) = RouteManager::new() else {
                 return;
             };
-            for route in self.pinned.values().chain(self.routes.iter().rev()) {
+            for (_, route) in self.pinned.drain() {
+                let _ = rm.delete(&route);
+            }
+            for route in self.routes.drain(..).rev() {
                 // Routes on the utun device usually vanish with it already.
-                let _ = rm.delete(route);
+                let _ = rm.delete(&route);
             }
         }
     }
@@ -217,12 +238,15 @@ mod macos {
         let mut rm = RouteManager::new().context("opening routing socket")?;
         let mut state = State {
             ifname: ifname.to_owned(),
-            pinning: plan.has_default(),
-            ..State::default()
+            routes: Vec::new(),
+            default_v4: plan.default_v4,
+            default_v6: plan.default_v6,
+            underlay: Vec::new(),
+            pinned: HashMap::new(),
         };
         let on_tunnel = |dst: IpAddr, len: u8| Route::new(dst, len).with_if_name(ifname.to_owned());
 
-        if state.pinning {
+        if plan.has_default() {
             for any in [
                 IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -235,7 +259,9 @@ mod macos {
             }
             // Pin each endpoint to its current path before the /1s capture it.
             for &ep in &plan.endpoints {
-                state.pin(&mut rm, ep, false);
+                if state.needs_pin(ep) && !state.pinned.contains_key(&ep) {
+                    state.pin(&mut rm, ep, false);
+                }
             }
         }
 
@@ -302,8 +328,11 @@ mod linux {
             .header
             .index;
 
-        for v in [IpVersion::V4, IpVersion::V6] {
-            remove_our_rules(&handle, v).await?;
+        if plan.default_v4 {
+            remove_our_rules(&handle, IpVersion::V4).await?;
+        }
+        if plan.default_v6 {
+            remove_our_rules(&handle, IpVersion::V6).await?;
         }
         for net in &plan.routes {
             let msg = match net {

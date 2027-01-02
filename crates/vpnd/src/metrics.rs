@@ -180,8 +180,13 @@ fn header(out: &mut String, name: &str, help: &str, kind: &str) {
 
 pub async fn serve(listener: TcpListener, latest: watch::Receiver<String>) {
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                tracing::warn!(%e, "metrics accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
         };
         if tokio::time::timeout(REQUEST_TIMEOUT, respond(stream, &latest))
             .await

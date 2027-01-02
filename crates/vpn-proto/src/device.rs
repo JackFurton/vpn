@@ -492,6 +492,8 @@ impl Peer {
         self.next = None;
         self.attempt = None;
         self.queue.clear();
+        self.awaiting_reply = None;
+        self.owe_keepalive = None;
     }
 
     fn slot(&mut self, which: Which) -> &mut Option<Slot> {
@@ -636,8 +638,12 @@ impl Device {
                 continue;
             };
             if c.endpoint != peer.configured_endpoint {
-                if let Some(to) = c.endpoint {
-                    self.endpoints_changed |= move_endpoint(&mut peer.endpoint, to);
+                match c.endpoint {
+                    Some(to) => self.endpoints_changed |= move_endpoint(&mut peer.endpoint, to),
+                    None => {
+                        self.endpoints_changed |= peer.endpoint.is_some();
+                        peer.endpoint = None;
+                    }
                 }
                 peer.configured_endpoint = c.endpoint;
             }
@@ -649,6 +655,8 @@ impl Device {
                 peer.previous = None;
                 peer.next = None;
                 peer.attempt = None;
+                peer.awaiting_reply = None;
+                peer.owe_keepalive = None;
             }
             peer.persistent_keepalive = c.persistent_keepalive;
             peer.allowed_ips = c.allowed_ips;
@@ -1249,10 +1257,16 @@ impl Device {
             return;
         };
         let peer = &mut self.peers[i];
+        if peer.is_expired(SystemTime::now()) {
+            debug!(%from, peer = ?peer.public_key, "ignoring response for expired peer");
+            peer.clear_sessions();
+            self.drops.add(DropReason::ExpiredSession, 1);
+            return;
+        }
         let attempt = peer.attempt.as_mut().expect("found above");
         let sent_at = attempt.last_sent;
-        let initiator = attempt.initiator.take().expect("found above");
-        match initiator.finish(m) {
+        let initiator = attempt.initiator.as_mut().expect("found above");
+        match initiator.try_finish(m) {
             Ok(session) => {
                 peer.attempt = None;
                 peer.counters.handshakes += 1;
@@ -1268,7 +1282,9 @@ impl Device {
                 self.flush(i, true, now, out);
             }
             // The index is visible on the wire, so anyone can send a bogus
-            // response. Leave the attempt in place for `tick` to retry.
+            // response (even with a valid mac1). `try_finish` leaves the
+            // initiator intact so the genuine response still completes the
+            // handshake immediately.
             Err(e) => {
                 debug!(%from, %e, "dropping response");
                 self.drops.add(DropReason::BadResponse, 1);
@@ -1284,6 +1300,12 @@ impl Device {
             self.drops.add(DropReason::UnknownSession, 1);
             return;
         };
+        if self.peers[i].is_expired(SystemTime::now()) {
+            trace!(index = d.receiver_index, "data for expired peer");
+            self.peers[i].clear_sessions();
+            self.drops.add(DropReason::ExpiredSession, 1);
+            return;
+        }
         let slot = self.peers[i].slot(which).as_ref().expect("found above");
         if slot.expired(now) {
             trace!("data for expired session");
@@ -1355,6 +1377,11 @@ impl Device {
             return out.discard(item);
         }
         let peer = &mut self.peers[i];
+        if peer.is_expired(SystemTime::now()) {
+            peer.clear_sessions();
+            self.drops.add(DropReason::ExpiredSession, 1);
+            return out.discard(item);
+        }
         let slot = peer.slot(which).as_mut().expect("found above");
         let rekey_on_receive = matches!(which, Which::Current)
             && slot.we_initiated
@@ -1705,14 +1732,45 @@ mod tests {
             .as_ref()
             .unwrap()
             .sender_index();
+
+        // Stamp a valid mac1 (anyone knowing A's public key can compute it)
+        // so the forged response actually reaches `on_response`.
         let mut forged = [0u8; HANDSHAKE_RESPONSE_LEN];
         forged[0] = 2;
         forged[8..12].copy_from_slice(&index.to_le_bytes());
+        MacKeys::new(&net.a_public).stamp(&mut forged, None);
         net.a.handle_udp(&forged, B, net.now, &mut Outbox::new());
+        assert_eq!(drops(&net.a, DropReason::BadResponse), 1);
 
+        // Even before REKEY_TIMEOUT, the genuine response must still finish
+        // the pending handshake without stalling.
+        let mut init_out = Outbox::new();
         net.drop_types.clear();
         let (_, at_b) = net.tick_a(REKEY_TIMEOUT);
         assert_eq!(at_b, vec![to_b(1)]);
+
+        // Now verify the exact race: real initiation -> forged response with
+        // valid mac1 -> real response arrives immediately -> succeeds with no retry.
+        net.now += REKEY_AFTER_TIME;
+        net.a.handle_tun(&to_b(2), net.now, &mut init_out);
+        let init_wire = init_out.iter().find(|(_, b)| b[0] == 1).unwrap().1.to_vec();
+        let mut resp_out = Outbox::new();
+        net.b.handle_udp(&init_wire, A, net.now, &mut resp_out);
+        let real_resp = resp_out.iter().find(|(_, b)| b[0] == 2).unwrap().1.to_vec();
+
+        let pending_idx = net.a.peers[0].pending_index().unwrap();
+        let mut forged2 = [0u8; HANDSHAKE_RESPONSE_LEN];
+        forged2[0] = 2;
+        forged2[8..12].copy_from_slice(&pending_idx.to_le_bytes());
+        MacKeys::new(&net.a_public).stamp(&mut forged2, None);
+        net.a.handle_udp(&forged2, B, net.now, &mut Outbox::new());
+        assert_eq!(drops(&net.a, DropReason::BadResponse), 2);
+        assert!(net.a.peers[0].pending_index().is_some());
+
+        let mut finish_out = Outbox::new();
+        net.a.handle_udp(&real_resp, B, net.now, &mut finish_out);
+        assert!(net.a.peers[0].pending_index().is_none());
+        assert_eq!(net.a.stats(net.now).peers[0].counters.handshakes, 2);
     }
 
     #[test]
@@ -2287,7 +2345,10 @@ mod tests {
         let mut b = b_at_a(&net);
         b.endpoint = Some(elsewhere);
         net.a.set_peers(vec![b]);
-        assert_eq!(net.a.peers[0].endpoint, Some(elsewhere));
+        let mut elsewhere_removed = b_at_a(&net);
+        elsewhere_removed.endpoint = None;
+        net.a.set_peers(vec![elsewhere_removed]);
+        assert_eq!(net.a.peers[0].endpoint, None);
         assert!(net.a.take_endpoints_changed());
     }
 
@@ -2395,5 +2456,36 @@ mod tests {
         net2.b.set_peers(vec![expired_a]);
         let (_, delivered) = net2.send_a(&to_b(1));
         assert!(delivered.is_empty(), "expired peer must not connect");
+
+        // Even before any `tick()` runs, data arriving for a peer whose
+        // expires_at just passed must be dropped immediately.
+        let mut net3 = Net::new();
+        net3.send_a(&to_b(1));
+        let wire = seal_batch(&mut net3, &[to_b(2)]).remove(0);
+        net3.b.peers[0].expires_at = Some(SystemTime::now() - Duration::from_secs(1));
+        let mut out = Outbox::new();
+        net3.b.handle_udp(&wire, A, net3.now, &mut out);
+        assert!(
+            out.is_empty(),
+            "expired peer data must be dropped before tick"
+        );
+        assert!(net3.b.peers[0].current.is_none());
+        assert_eq!(drops(&net3.b, DropReason::ExpiredSession), 1);
+
+        // Similarly, an in-flight handshake response arriving after the peer
+        // expired must not establish a session.
+        let mut net4 = Net::new();
+        let mut init_out = Outbox::new();
+        net4.a.handle_tun(&to_b(1), net4.now, &mut init_out);
+        let init_wire = init_out.iter().next().unwrap().1.to_vec();
+        let mut resp_out = Outbox::new();
+        net4.b.handle_udp(&init_wire, A, net4.now, &mut resp_out);
+        let resp_wire = resp_out.iter().next().unwrap().1.to_vec();
+        net4.a.peers[0].expires_at = Some(SystemTime::now() - Duration::from_secs(1));
+        let mut done_out = Outbox::new();
+        net4.a.handle_udp(&resp_wire, B, net4.now, &mut done_out);
+        assert!(done_out.is_empty());
+        assert!(net4.a.peers[0].current.is_none());
+        assert_eq!(drops(&net4.a, DropReason::ExpiredSession), 1);
     }
 }
